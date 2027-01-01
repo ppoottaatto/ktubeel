@@ -89,7 +89,7 @@ public final class Proto {
     }
 
     public static byte[] pskKey(String psk) {
-        return sha256(("ktubeel-psk-v1|" + psk).getBytes(StandardCharsets.UTF_8));
+        return sha256(("tuberl-psk-v1|" + psk).getBytes(StandardCharsets.UTF_8));
     }
 
     public static byte[] hmac(byte[] key, byte[]... parts) {

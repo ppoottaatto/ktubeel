@@ -24,6 +24,8 @@ Ktubeel 是一个面向 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优�
 - **地址统一并自动探测**：只保留原有的 `p2p:`、`udp:`、`tcp:` 三种前缀；不需要任何特殊前缀来开启优化——模组对每条连接先发 Ktubeel 握手，对端是 `ktubeeld` 就自动启用压缩/引用/缓存，是旧网关或普通服务端就自动退回原始字节透传（失败结果缓存 60 秒）。
 - **TCP 压缩传输**：`ktubeeld -port-tcp` 现在同时支持 Ktubeel 与原始字节转发；`tcp:` 地址走该 TCP 路径并自动探测。`-port-tcp` 与原版直连端口都可被模组客户端自动识别并启用优化。
 - **原版直连也能压缩**：在游戏内直接用 `主机:端口` 连接 `ktubeeld` 的 TCP 监听端口时，模组会经本地桥接自动探测并启用 Ktubeel；连接普通服务器则透明 TCP 转发（单人游戏不受影响）。
+- **掉线等待重连（会话恢复）**：协商启用 Ktubeel 的连接在物理链路中断后不再立刻断线——客户端保持游戏内连接并自动重连（最长约 15 秒），网关保留 Minecraft 服务端连接、记录层字典与重复包缓存；重连成功后通过 `KTUR`/`KTRA` 握手按已完整解码的字节偏移续传（每方向保留最近 2 MiB 历史，会话 token 鉴权），玩家留在服务器里继续游戏。正常退出与服务端断开用 `RecordBye` 干净结束；超过恢复窗口或历史不足时按正常断线处理。`p2p:`/`udp:` 重连会重建通道并在底层路径失效时重新打洞。
+- **与 Tuberl 兼容**：隧道握手、加密与 PSK 派生沿用同一作者的 Tuberl 1.1.0；旧版 `tuberld` 服务端可被自动识别并退回纯字节透传（不压缩也可正常进入），`ktubeeld` 也兼容旧 Tuberl 客户端与直接连接 TCP 监听的原版客户端。
 - **自带传输层**：自实现 KCP 可靠流、每个数据报 AES-GCM 加密、密钥交换与 PSK 认证、IPv4/IPv6 双栈、`-proxy-protocol` 透传玩家地址。
 - **实测结果**（真实 Leaf 26.3 离线服、`network-compression-threshold=256`，直接对照原版线缆流量）：
   - 原版对照（脚本化登录 + 配置 + 出生点 15 秒，共 305 帧）：解压后 payload 2,380,939 B，原版 TCP 线缆实际只发了 205,777 B（原版逐包 zlib 已把它压到 8.6%）；
@@ -45,7 +47,7 @@ Ktubeel 是一个面向 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优�
 ./ktubeeld -v -port 26001 -port-mc 26000 -port-tcp 26001 -psk <共享密码> -log ktubeeld.log
 ```
 
-常用参数：`-port`（UDP 与默认 TCP 目标）、`-port-udp`、`-port-mc`、`-port-tcp`、`-psk`、`-psk-only`、`-stun`、`-rendezvous`、`-proxy-protocol`、`-idle`、`-log`；`ktubeeld -h` 可看完整说明，架构细节见 `docs/ARCHITECTURE.md`。`-port-tcp` 需与公网 UDP 端口同号才能让 `tcp:` 地址走通；TCP 监听为明文（不做隧道加密）。
+常用参数：`-port`（UDP 与默认 TCP 目标）、`-port-udp`、`-port-mc`、`-port-tcp`、`-psk`、`-psk-only`、`-stun`、`-rendezvous`、`-proxy-protocol`、`-idle`、`-log`；`ktubeeld -h` 可看完整说明，架构细节见 `docs/ARCHITECTURE.md`。`-port-tcp` 需与公网 UDP 端口同号才能让 `tcp:` 地址走通；TCP 监听不叠加 Ktubeel/UDP 隧道那层 AES-GCM 加密，承载的是原版 Minecraft TCP 字节流，Minecraft 自身协商的协议加密照常透传（此时自动回退原始字节转发）。
 
 ### 客户端
 
@@ -62,19 +64,20 @@ IPv6 直连:tcp:my-secret
 
 ### 确认优化生效
 
-- 网关 `-v` 日志每条会话结束打印 `stats raw_in=… backend_wire=… tunnel_out=… refs=… ref_bytes=… manifest=… saved_payload=…% saved_wire=…%`；`saved_wire` 才是相对原版线缆流量的节省上限估计，第二次进服 `refs` 与 `saved_wire` 会明显更高。
+- 网关 `-v` 日志每条会话结束打印 `stats raw_in=… backend_wire=… tunnel_out=… refs=… ref_bytes=… manifest=… resumes=… saved_payload=…% saved_wire=…%`；`saved_wire` 才是相对原版线缆流量的节省上限估计，第二次进服 `refs` 与 `saved_wire` 会明显更高，`resumes` 为掉线恢复次数。
 - 客户端游戏目录出现 `ktubeel-cache/`（32 位十六进制哈希文件名）即缓存已生效；第二次连接的 `logs/latest.log` 中可见 `ktubeel: session accepted, manifest=<非 0>`；退回透传时可见 `ktubeel: peer does not speak the Ktubeel protocol, using raw passthrough`。
 
 ## 兼容性
 
 - 客户端模组：Fabric，Minecraft 26.3（Java 25 / Loader ≥ 0.20.1）与 1.21.11（Java 21 / Loader ≥ 0.16.14）。
 - 不修改 Minecraft 的网络栈与数据包内容，可与 Sodium、ReplayMod、Fabric API 等模组共存。
-- 正版验证（`online-mode=true`）后端：连接自动回退为纯字节透传，能正常游戏但没有包级优化。
-- 服务端旧版 `tuberld` 或普通 Minecraft 服务端：模组自动退回纯字节透传，可正常连接。
+- 正版验证（`online-mode=true`）后端：连接自动回退为纯字节透传，能正常游戏但没有包级优化与会话恢复。
+- 服务端旧版 `tuberld` 或普通 Minecraft 服务端：模组自动退回纯字节透传，可正常连接（无压缩）。
+- 会话恢复仅适用于 Ktubeel 记录层生效的连接；原始透传与在线模式回退后的连接不支持恢复，超过约 15 秒恢复窗口后按正常断线处理。
 
 ## 文档与许可
 
 - `README.md`：总览、地址说明与构建/测试
 - `docs/KTUBEEL.md`：Ktubeel 流协议 v1 规范与自动探测说明
 - `docs/ARCHITECTURE.md`、`docs/NAT-TRAVERSAL.md`、`docs/RENDEZVOUS.md`：隧道、打洞与信令细节
-- 许可：LGPL-3.0-only；派生自 Tuberl（见 `NOTICE`），Ktubeel 新增部分同样以 LGPL-3.0-only 发布。
+- 许可：LGPL-3.0-only；Ktubeel 与 [Tuberl](https://github.com/ppoottaatto/tuberl) 为同一作者的项目，隧道/传输/模组基础源自 Tuberl（见 `NOTICE`），Ktubeel 新增部分同样以 LGPL-3.0-only 发布。

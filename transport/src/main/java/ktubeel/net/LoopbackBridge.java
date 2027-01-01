@@ -12,7 +12,9 @@ import java.net.SocketException;
 
 import ktubeel.kcp.KcpStream;
 import ktubeel.stream.KcpIo;
+import ktubeel.stream.Ktubeel;
 import ktubeel.stream.KtubeelSession;
+import ktubeel.stream.LinkTransport;
 import ktubeel.stream.PayloadCache;
 
 /**
@@ -37,16 +39,6 @@ import ktubeel.stream.PayloadCache;
  */
 public final class LoopbackBridge implements Closeable {
 
-    /** One open byte stream towards the peer: a KCP channel or a TCP socket. */
-    public interface Transport extends Closeable {
-        InputStream in() throws IOException;
-
-        OutputStream out() throws IOException;
-
-        @Override
-        void close();
-    }
-
     private static final int PEER_UNKNOWN = 0;
     private static final int PEER_KTUBEEL = 1;
     private static final int PEER_LEGACY = 2;
@@ -54,7 +46,10 @@ public final class LoopbackBridge implements Closeable {
     /** How long a "peer does not speak Ktubeel" finding is trusted. */
     private static final long LEGACY_RETRY_MS = 60_000L;
 
-    private final P2pClient client;
+    private final Object clientLock = new Object();
+    /** Replaced by a fresh P2pClient when a reconnect needs a new UDP path. */
+    private volatile P2pClient client;
+    private final java.util.function.Supplier<P2pClient> clientSupplier;
     /** Target of a direct TCP bridge, null for a P2P tunnel bridge. */
     private final String tcpHost;
     private final int tcpPort;
@@ -112,7 +107,21 @@ public final class LoopbackBridge implements Closeable {
                           java.util.function.Consumer<Throwable> errorReporter,
                           PayloadCache ktubeelCache,
                           java.util.function.Consumer<String> log) throws IOException {
-        this(client, null, 0, channelTimeoutMs, errorReporter, ktubeelCache, log);
+        this(client, channelTimeoutMs, errorReporter, ktubeelCache, log, null);
+    }
+
+    /**
+     * @param clientSupplier optional factory for a brand new P2pClient; used
+     *                       when reopening a channel fails because the
+     *                       underlying UDP path itself has gone away (network
+     *                       switch, NAT rebinding, ...)
+     */
+    public LoopbackBridge(P2pClient client, long channelTimeoutMs,
+                          java.util.function.Consumer<Throwable> errorReporter,
+                          PayloadCache ktubeelCache,
+                          java.util.function.Consumer<String> log,
+                          java.util.function.Supplier<P2pClient> clientSupplier) throws IOException {
+        this(client, null, 0, channelTimeoutMs, errorReporter, ktubeelCache, log, clientSupplier);
     }
 
     /**
@@ -127,14 +136,16 @@ public final class LoopbackBridge implements Closeable {
         if (host == null || host.isBlank() || port <= 0 || port > 65535) {
             throw new IOException("invalid TCP target");
         }
-        return new LoopbackBridge(null, host.trim(), port, connectTimeoutMs, errorReporter, ktubeelCache, log);
+        return new LoopbackBridge(null, host.trim(), port, connectTimeoutMs, errorReporter, ktubeelCache, log, null);
     }
 
     private LoopbackBridge(P2pClient client, String tcpHost, int tcpPort, long channelTimeoutMs,
                            java.util.function.Consumer<Throwable> errorReporter,
                            PayloadCache ktubeelCache,
-                           java.util.function.Consumer<String> log) throws IOException {
+                           java.util.function.Consumer<String> log,
+                           java.util.function.Supplier<P2pClient> clientSupplier) throws IOException {
         this.client = client;
+        this.clientSupplier = clientSupplier;
         this.tcpHost = tcpHost;
         this.tcpPort = tcpPort;
         this.channelTimeoutMs = channelTimeoutMs;
@@ -211,7 +222,7 @@ public final class LoopbackBridge implements Closeable {
     }
 
     private void handle(Socket socket) {
-        Transport transport = null;
+        LinkTransport transport = null;
         try {
             socket.setTcpNoDelay(true);
             transport = openTransport();
@@ -254,10 +265,15 @@ public final class LoopbackBridge implements Closeable {
     }
 
     /** Opens one fresh transport to the peer. */
-    private Transport openTransport() throws IOException {
+    private LinkTransport openTransport() throws IOException {
+        return openTransport(channelTimeoutMs);
+    }
+
+    /** Opens a fresh transport, rebuilding the P2P client if its UDP path died. */
+    private LinkTransport openTransport(long timeoutMs) throws IOException {
         if (client != null) {
-            KcpStream stream = client.open(channelTimeoutMs);
-            return new Transport() {
+            KcpStream stream = openKcpStream(timeoutMs);
+            return new LinkTransport() {
                 private final InputStream in = new KcpIo.Input(stream);
                 private final OutputStream out = new KcpIo.Output(stream);
 
@@ -280,13 +296,13 @@ public final class LoopbackBridge implements Closeable {
         Socket socket = new Socket();
         try {
             socket.setTcpNoDelay(true);
-            int timeout = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, channelTimeoutMs));
+            int timeout = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, timeoutMs));
             socket.connect(new InetSocketAddress(tcpHost, tcpPort), timeout);
         } catch (IOException e) {
             closeQuietly(socket);
             throw e;
         }
-        return new Transport() {
+        return new LinkTransport() {
             @Override
             public InputStream in() throws IOException {
                 return socket.getInputStream();
@@ -304,19 +320,66 @@ public final class LoopbackBridge implements Closeable {
         };
     }
 
+    private KcpStream openKcpStream(long timeoutMs) throws IOException {
+        P2pClient active = client;
+        try {
+            return active.open(timeoutMs);
+        } catch (IOException first) {
+            java.util.function.Supplier<P2pClient> supplier = clientSupplier;
+            if (supplier == null) {
+                throw first;
+            }
+            P2pClient replacement;
+            try {
+                replacement = supplier.get();
+            } catch (RuntimeException error) {
+                replacement = null;
+            }
+            if (replacement == null) {
+                throw first;
+            }
+            P2pClient old = null;
+            P2pClient chosen;
+            synchronized (clientLock) {
+                if (client == active) {
+                    old = client;
+                    client = replacement;
+                    replacement = null;
+                }
+                chosen = client;
+            }
+            if (old != null) {
+                try {
+                    old.close();
+                } catch (RuntimeException ignored) {
+                    // best effort
+                }
+            }
+            if (replacement != null) {
+                try {
+                    replacement.close();
+                } catch (RuntimeException ignored) {
+                    // best effort
+                }
+            }
+            return chosen.open(timeoutMs);
+        }
+    }
+
     /**
      * Speaks the Ktubeel protocol for one local connection: the local Minecraft
      * client keeps using plain vanilla TCP, and everything on the peer side is
      * re-encoded by {@link KtubeelSession}.
      */
-    private void runKtubeel(Socket socket, Transport transport) throws IOException {
+    private void runKtubeel(Socket socket, LinkTransport transport) throws IOException {
         Runnable abort = () -> {
             closeQuietly(socket);
             transport.close();
         };
         try {
             KtubeelSession.run(socket.getInputStream(), socket.getOutputStream(),
-                    transport.in(), transport.out(), ktubeelCache, abort, log);
+                    transport, this::openTransport, ktubeelCache, abort, log,
+                    Ktubeel.HANDSHAKE_TIMEOUT_MS);
             peerState = PEER_KTUBEEL;
             abort.run();
         } catch (KtubeelSession.NotKtubeelException e) {
@@ -351,7 +414,7 @@ public final class LoopbackBridge implements Closeable {
         return false;
     }
 
-    private void pump(Socket socket, Transport transport) {
+    private void pump(Socket socket, LinkTransport transport) {
         Thread up = new Thread(() -> copy(socket, transport), "ktubeel-up");
         up.setDaemon(true);
         up.start();
@@ -363,7 +426,7 @@ public final class LoopbackBridge implements Closeable {
         }
     }
 
-    private void copy(Socket socket, Transport transport) {
+    private void copy(Socket socket, LinkTransport transport) {
         byte[] buf = new byte[32 * 1024];
         try {
             InputStream in = socket.getInputStream();
@@ -383,7 +446,7 @@ public final class LoopbackBridge implements Closeable {
         }
     }
 
-    private void copyToSocket(Transport transport, Socket socket) {
+    private void copyToSocket(LinkTransport transport, Socket socket) {
         byte[] buf = new byte[32 * 1024];
         try {
             InputStream in = transport.in();

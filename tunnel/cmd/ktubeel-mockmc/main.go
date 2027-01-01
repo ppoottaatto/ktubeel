@@ -20,6 +20,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/ppoottaatto/ktubeel/tunnel/internal/ktubeel"
 )
@@ -52,6 +53,8 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:26003", "TCP address to listen on")
 	bigSize := flag.Int("big", 32768, "payload size of the repeated packet")
 	repeats := flag.Int("repeats", 3, "number of times the big packet is sent")
+	pauseAfter := flag.Int("pause-after", 0, "pause after sending this many frames (0 disables)")
+	pauseMs := flag.Int("pause-ms", 0, "pause length in milliseconds when -pause-after triggers")
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "ktubeel-mockmc ", log.LstdFlags|log.Lmicroseconds)
@@ -65,11 +68,11 @@ func main() {
 		if err != nil {
 			logger.Fatalf("accept: %v", err)
 		}
-		go serve(conn, *bigSize, *repeats, logger)
+		go serve(conn, *bigSize, *repeats, *pauseAfter, *pauseMs, logger)
 	}
 }
 
-func serve(conn net.Conn, bigSize, repeats int, logger *log.Logger) {
+func serve(conn net.Conn, bigSize, repeats, pauseAfter, pauseMs int, logger *log.Logger) {
 	defer conn.Close()
 	if tc, ok := conn.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
@@ -77,22 +80,34 @@ func serve(conn net.Conn, bigSize, repeats int, logger *log.Logger) {
 	plain := ktubeel.FrameMode{}
 	compressed := ktubeel.FrameMode{Compression: true, Threshold: threshold}
 
+	frames := 0
+	pause := func() {
+		if pauseAfter > 0 && frames == pauseAfter && pauseMs > 0 {
+			time.Sleep(time.Duration(pauseMs) * time.Millisecond)
+		}
+	}
 	setCompression := append(ktubeel.AppendVarInt(nil, setCompressionID), ktubeel.AppendVarInt(nil, threshold)...)
 	if err := ktubeel.WriteFrame(conn, plain, setCompression); err != nil {
 		logger.Printf("write set compression: %v", err)
 		return
 	}
+	frames++
+	pause()
 	login := append(ktubeel.AppendVarInt(nil, loginSuccessID), []byte("ktubeel-login")...)
 	if err := ktubeel.WriteFrame(conn, compressed, login); err != nil {
 		logger.Printf("write login success: %v", err)
 		return
 	}
+	frames++
+	pause()
 	big := BigPayload(bigSize)
 	for i := 0; i < repeats; i++ {
 		if err := ktubeel.WriteFrame(conn, compressed, big); err != nil {
 			logger.Printf("write big %d: %v", i, err)
 			return
 		}
+		frames++
+		pause()
 	}
 	small := []byte{0x26, 1, 2, 3}
 	for i := 0; i < 2; i++ {
@@ -100,6 +115,8 @@ func serve(conn net.Conn, bigSize, repeats int, logger *log.Logger) {
 			logger.Printf("write small %d: %v", i, err)
 			return
 		}
+		frames++
+		pause()
 	}
 	logger.Printf("script sent to %s (login=%s, big=%s)", conn.RemoteAddr(), strconv.Itoa(len(login)), strconv.Itoa(len(big)))
 

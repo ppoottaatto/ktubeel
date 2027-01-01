@@ -206,3 +206,42 @@ jobs:
           java -cp "$JAR" ktubeel.tools.KtubeelClientTest 127.0.0.1 "$RPORT" | tee /tmp/ktc-raw.log
           grep -q "ok=true" /tmp/ktc-raw.log
           grep -q "does not speak the Ktubeel protocol" /tmp/ktbridge-raw.log
+
+      # Session recovery: drop the TCP transport in the middle of a scripted
+      # session. The client bridge must keep the Minecraft connection alive,
+      # reconnect, resume the record stream and let the test finish ok=true;
+      # the gateway stats line must report resumes=1.
+      - name: ktubeel resume interop
+        run: |
+          set -eu
+          /tmp/ktubeel-mockmc -listen 127.0.0.1:26010 -pause-after 2 -pause-ms 5000 > /tmp/mockmc-resume.log 2>&1 &
+          /tmp/ktubeeld -v -port 26010 -port-tcp 26011 -psk ci-test -stun off -rendezvous off -idle 10s > /tmp/ktubeeld-resume.log 2>&1 &
+          python3 tools/tcp-drop-proxy.py 26012 26011 26013 > /tmp/ktproxy.log 2>&1 &
+          sleep 2
+          cat /tmp/ktproxy.log
+          JAR=$(ls transport/build/libs/*cli.jar)
+          rm -rf /tmp/ktubeel-cache-resume
+          java -cp "$JAR" ktubeel.tools.BridgeMain --ktubeel --tcp 127.0.0.1:26012 --cache /tmp/ktubeel-cache-resume > /tmp/ktbridge-resume.log 2>&1 &
+          sleep 2
+          cat /tmp/ktbridge-resume.log
+          PORT=$(sed -n 's/^BRIDGE \([0-9]*\)$/\1/p' /tmp/ktbridge-resume.log | head -n1)
+          test -n "$PORT"
+          java -cp "$JAR" ktubeel.tools.KtubeelClientTest 127.0.0.1 "$PORT" > /tmp/ktc-resume.log 2>&1 &
+          CLIENT=$!
+          sleep 2
+          python3 - <<'PY'
+          import socket
+          s = socket.create_connection(("127.0.0.1", 26013), timeout=5)
+          s.sendall(b"drop\n")
+          assert s.recv(16).strip() == b"ok"
+          s.close()
+          PY
+          wait "$CLIENT"
+          cat /tmp/ktc-resume.log
+          grep -q "ok=true" /tmp/ktc-resume.log
+          cat /tmp/ktbridge-resume.log
+          grep -q "connection restored" /tmp/ktbridge-resume.log
+          sleep 2
+          cat /tmp/ktubeeld-resume.log
+          grep -q "link resumed" /tmp/ktubeeld-resume.log
+          grep -q "resumes=1" /tmp/ktubeeld-resume.log

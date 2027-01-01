@@ -39,6 +39,20 @@ public final class Ktubeel {
     /** Protocol version carried in the hello and the ack. */
     public static final int PROTOCOL_VERSION = 1;
 
+    /** Hello flag: the client asks for a resumable session and understands a token ack. */
+    public static final int FLAG_RESUME = 1;
+
+    /** Resume preface magic bytes (client request / gateway ack). */
+    public static final byte[] MAGIC_RESUME_REQ = {'K', 'T', 'U', 'R'};
+    public static final byte[] MAGIC_RESUME_ACK = {'K', 'T', 'R', 'A'};
+    public static final int RESUME_VERSION = 1;
+    public static final int RESUME_OK = 0;
+    public static final int RESUME_UNKNOWN = 1;
+    public static final int RESUME_HISTORY = 2;
+    public static final int RESUME_BAD_VERSION = 3;
+    public static final int RESUME_STALE = 4;
+    public static final int RESUME_INTERNAL = 5;
+
     /**
      * How long the client waits for the gateway's hello ack before treating
      * the peer as a non-Ktubeel endpoint and falling back to raw bytes.
@@ -57,6 +71,7 @@ public final class Ktubeel {
     public static final byte RECORD_RAW_PACKET = 0x01;
     public static final byte RECORD_REF = 0x02;
     public static final byte RECORD_RAW_SWITCH = 0x03;
+    public static final byte RECORD_BYE = 0x04;
 
     /** Shared DEFLATE dictionary size. */
     public static final int HISTORY_SIZE = 32768;
@@ -68,4 +83,6 @@ public final class Ktubeel {
     public static final int STATUS_OK = 0;
     public static final int STATUS_VERSION_MISMATCH = 1;
     public static final int STATUS_MANIFEST_TOO_LARGE = 2;
+    /** Gateway could not dial the Minecraft server for a fresh session. */
+    public static final int STATUS_BACKEND_UNAVAILABLE = 3;
 }

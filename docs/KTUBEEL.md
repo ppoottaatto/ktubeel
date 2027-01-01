@@ -40,7 +40,8 @@ flags    u32 big-endian                   4 字节
 status   u8                               1 字节
 ```
 
-  status：`0` 接受；`1` 版本不符（此 version 字段为网关支持的版本）；`2` manifest 过大。
+  status：`0` 接受；`1` 版本不符（此 version 字段为网关支持的版本）；`2` manifest 过大；`3` 后端不可达。
+- **会话恢复协商（flag bit 0）**：客户端在 hello 的 flags 里置 `1` 表示支持恢复；网关若支持，在 ack 的 flags 里同样置 `1`，并在 11 字节 ack 之后紧接 16 字节随机会话 token；否则 flags 为 `0` 且没有 token，双方退回不支持恢复的普通会话。旧客户端（flags=0）与旧网关（ack flags=0）都保持原有行为。
 - `hashes` 是客户端对同内容 payload 的缓存声明（来自本地 `ktubeel-cache/` 目录，最多 2048
   个，最近使用的优先）。网关只会在**登录阶段结束后**用这些哈希发引用，绝不会用于登录包。
 - 客户端在收到 Ack 且 `status == 0`、`version == 1` 之后才开始原版 Minecraft 协议交互。
@@ -92,6 +93,7 @@ data      compLen 字节        原始 DEFLATE（nowrap）压缩数据
 | `0x01` | `RecordRawPacket` | 一个**解压后的原版数据包负载**（包 id + 字段） |
 | `0x02` | `RecordRef` | 16 字节内容哈希（仅网关 → 客户端） |
 | `0x03` | `RecordRawSwitch` | 空（客户端 → 网关，见第 4 节） |
+| `0x04` | `RecordBye` | 空（任一方 → 对方；干净关闭会话，不触发恢复等待） |
 
 - 客户端不得发送 `RecordRef`；网关收到即以协议错误断开。
 - 记录层不提供完整性校验（DEFLATE 本身没有 CRC）；UDP/KCP 通道的完整性由下层每个数据报的
@@ -161,14 +163,50 @@ play 阶段的数据包内容完全不解析，因此与游戏版本、插件、
   文件名 = 32 位十六进制哈希，内容 = payload；读取时重新校验哈希。下次连接的 Hello
   manifest 取最近使用的至多 2048 条，实现「回访」加速。
 
-## 6. 为什么安全（语义不变）
+## 6. 会话恢复（Resume）
+
+协商了 flag bit 0 的会话在两个方向都维护一份逻辑字节流（记录层的原始字节流）的可重放历史，物理传输
+（KCP 通道或 TCP 连接）断开后不结束会话：
+
+- **历史窗口**：每方向保留最近 2 MiB 逻辑字节（按大块分片、惰性增长）；单条记录大于 2 MiB 时至少
+  保留该条记录。发送方等待物理传输的未发送字节超过 512 KiB 时写入方阻塞（背压），因此断线期间
+  不会无限产生数据。
+- **已解码偏移**：接收方只有在一条记录完整读入并解压成功后，才把「已完整解码字节数」提交为
+  下一次恢复的续传起点（`RecordReader.BytesRead`）。中途失败的半条记录会被丢弃，恢复后从该
+  偏移重读整条记录。
+- **检测**：物理传输读写错误立即触发恢复；连续 20 秒没有任何入站字节（服务端约每 15 秒发
+  KeepAlive）也判定链路中断。最长恢复窗口 15 秒。客户端从 250 ms 起、逐步退避到最长 1 秒重试。
+- **恢复握手**（在一条全新的 KCP 通道或 TCP 连接上，位于记录层之外）：
+
+```
+客户端 → 网关： "KTUR" | version u16 | token[16] | attempt u64 | clientRecv u64
+网关 → 客户端： "KTRA" | version u16 | status u8 | reserved u8 | serverRecv u64
+```
+
+  - `version = 1`；`token` 是首次握手 ack 里网关分配的 16 字节随机值；`attempt` 每次重试递增；
+  - `clientRecv` 是客户端已完整解码的网关→客户端逻辑字节偏移；`serverRecv` 是网关已完整解码的
+    客户端→网关逻辑字节偏移；
+  - `status`：`0` 成功；`1` 无此会话/会话已结束；`2` 请求的偏移已超出保留历史；`3` 版本不符；
+    `4` 过期的 attempt；`5` 内部错误。
+- **重放**：网关把自身出站历史从 `clientRecv` 开始重放，然后把 `outSent` 设为 `clientRecv` 继续发送新
+  数据；客户端把自身出站历史从 `serverRecv` 开始重放。新传输上的字节从该偏移对应的记录边界开始，
+  接收方把读位置回退到最后提交偏移并重新读取被中断的记录。两端压缩字典、ring、manifest 与
+  framing 状态全程保持不变。
+- **乱序并发恢复**：有效的新 `attempt` 可替换仍在（或看似仍在）工作的旧传输；旧传输关闭后其
+  读线程丢弃任何迟到字节。重放偏移不在保留历史内或 attempt 不递增都会被拒绝。
+- **干净关闭**：正常结束通过 `RecordBye`（0x04）通知对方，并在超时内把已写数据刷到物理传输后
+  关闭，双方不会进入恢复；只有物理层意外中断才会触发恢复。
+- **回退限制**：进入第 4 节的原始字节透传（在线模式）时恢复关闭；旧网关（未协商 flag bit 0）、
+  普通 Minecraft 服务端及旧版 `tuberld` 引起的原始透传没有会话恢复。
+
+## 7. 为什么安全（语义不变）
 
 - 优化只改变**传输编码**：发出去的永远是后端真实发送过的同一个 payload 字节序列。
 - 登录阶段（凭据、密钥交换）不缓存、不引用；`Encryption Request` 之后直接回退原始透传。
 - 引用只在「同一会话内网关确实发过该 raw payload」或「客户端 Hello 明确声明自己有」时使用，
   并且客户端会校验哈希与长度。
 
-## 7. 互操作测试
+## 8. 互操作测试
 
 - `tunnel/internal/ktubeel/*_test.go`：分帧、记录层字典压缩、ring、网关会话（含引用、
   Set Compression、加密切换、旧客户端透传、坏 Hello 拒绝）。
@@ -178,4 +216,9 @@ play 阶段的数据包内容完全不解析，因此与游戏版本、插件、
   - UDP/KCP 隧道：第一遍要求网关日志出现 `refs=2`，复用同一磁盘缓存的第二遍要求 `refs=4`（含 manifest 命中）；
   - TCP 监听（`-port-tcp`）：新缓存重复 `refs=2` → `refs=4`，断言 `tcp stats` 行；
   - TCP 自动回退：`BridgeMain --ktubeel --tcp` 直连普通 `ktubeel-mockmc`，桥日志出现
-    `does not speak the Ktubeel protocol`，客户端仍 `ok=true`。
+    `does not speak the Ktubeel protocol`，客户端仍 `ok=true`；
+  - 会话恢复：`ktubeel-mockmc -pause-after 2` 暂停发送期间用 `tools/tcp-drop-proxy.py` 断开
+    TCP 传输，客户端 `KtubeelClientTest` 仍在原连接上完成并 `ok=true`，桥日志出现
+    `connection restored`，网关统计出现 `link resumed` 与 `resumes=1`。
+- Go 单测 `resume_test.go` 覆盖历史窗口与一次真实的 TCP 断线重连（网关只拨号一次后端、双向续传）；
+  Java 单测 `ResumableLinkTest` 覆盖双向偏移重放与恢复握手。

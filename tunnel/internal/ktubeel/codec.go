@@ -29,10 +29,12 @@ const (
 	// SessionRingBytes is the deterministic per-session ring size in bytes.
 	SessionRingBytes = 8 << 20
 
-	// helloTimeout bounds how long the gateway waits for the first four bytes
-	// of a channel: "KTUB" means a Ktubeel client, anything else is treated as
-	// a legacy (Tuberl) transparent byte-stream client.
+	// helloTimeout bounds how long the gateway waits for the first bytes of a
+	// channel: "KTUB" starts Ktubeel, "KTUR" resumes a session, anything else
+	// is treated as a legacy (Tuberl) transparent byte-stream client.
 	helloTimeout = 10 * time.Second
+	// resumeReadTimeout bounds reading a resume prelude after the magic.
+	resumeReadTimeout = 5 * time.Second
 	// switchTimeout bounds how long the gateway waits for the client's
 	// Encryption Response + raw switch records.
 	switchTimeout = 30 * time.Second
@@ -42,6 +44,8 @@ var (
 	errEncryptionRequest = errors.New("ktubeel: encryption requested")
 	errRawSwitch         = errors.New("ktubeel: client switched to raw")
 	errHelloTimeout      = errors.New("ktubeel: hello timeout")
+	errBackendBye        = errors.New("ktubeel: backend closed")
+	errPeerBye           = errors.New("ktubeel: client closed")
 )
 
 // Stats summarises one optimized channel.
@@ -56,14 +60,34 @@ type Stats struct {
 	RawPacketsOK int64
 }
 
-// Serve runs one Ktubeel channel between the tunnel stream and the local
-// Minecraft server connection.
-//
-// The first four bytes on the stream decide the protocol: "KTUB" selects the
-// optimized Ktubeel record layer; anything else is a legacy Tuberl client and
-// is bridged byte for byte, so ktubeeld also works with unmodified Tuberl
-// clients.
+// Serve runs one Ktubeel gateway connection using an already connected backend.
+// It is the convenience entry point used by tests and by older callers; new
+// code should use ServeStream so resume connections do not dial a backend.
 func Serve(stream io.ReadWriteCloser, backend net.Conn, logf func(string, ...any)) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	used := false
+	dial := func() (net.Conn, error) {
+		if used {
+			return nil, errors.New("ktubeel: backend already used")
+		}
+		used = true
+		return backend, nil
+	}
+	ServeStream(stream, dial, logf)
+	if !used && backend != nil {
+		backend.Close()
+	}
+}
+
+// ServeStream runs the gateway side on one freshly accepted stream (a KCP
+// channel or a TCP connection).  The first bytes choose between a fresh
+// Ktubeel session ("KTUB"), resuming a recovering session ("KTUR") and legacy
+// transparent byte passthrough.  dial is only called for fresh/legacy
+// connections; a resume connection is handed to the existing session without
+// touching the Minecraft server.
+func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf func(string, ...any)) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -71,19 +95,25 @@ func Serve(stream io.ReadWriteCloser, backend net.Conn, logf func(string, ...any
 		logf("warning: this Go toolchain writes corrupt DEFLATE streams with a preset dictionary; " +
 			"cross-record dictionary compression is disabled (build with Go 1.27 or newer)")
 	}
-	defer func() {
-		stream.Close()
-		backend.Close()
-	}()
-
 	magic, err := readWithTimeout(stream, 4, helloTimeout)
 	if err != nil {
 		if errors.Is(err, errHelloTimeout) {
 			logf("no hello within %s; closing", helloTimeout)
 		}
+		stream.Close()
+		return
+	}
+	if string(magic) == ResumeMagicReq {
+		handleResume(stream, logf)
 		return
 	}
 	if string(magic) != MagicHello {
+		backend, derr := dial()
+		if derr != nil {
+			logf("cannot reach minecraft server: %v", derr)
+			stream.Close()
+			return
+		}
 		logf("legacy raw client")
 		pipeBoth(stream, backend, magic)
 		return
@@ -91,24 +121,74 @@ func Serve(stream io.ReadWriteCloser, backend net.Conn, logf func(string, ...any
 
 	version, flags, manifest, count, ok := readHello(stream)
 	if !ok {
+		stream.Close()
 		return
 	}
-	_ = flags
-
 	if version != ProtocolVersion {
-		writeAck(stream, 1, 0, 1)
+		writeAckExt(stream, 1, 0, AckBadVersion, nil)
 		logf("unsupported ktubeel version %d", version)
+		stream.Close()
 		return
 	}
 	if count > MaxManifest {
-		writeAck(stream, ProtocolVersion, 0, 2)
+		writeAckExt(stream, ProtocolVersion, 0, AckManifestLarge, nil)
 		logf("manifest too large (%d entries)", count)
+		stream.Close()
 		return
 	}
-	if err := writeAck(stream, ProtocolVersion, 1, 0); err != nil {
+	if flags&FlagResume != 0 {
+		token, terr := newToken()
+		if terr != nil {
+			writeAckExt(stream, ProtocolVersion, 0, AckBackendFailure, nil)
+			stream.Close()
+			return
+		}
+		backend, derr := dial()
+		if derr != nil {
+			writeAckExt(stream, ProtocolVersion, 0, AckBackendFailure, nil)
+			logf("cannot reach minecraft server: %v", derr)
+			stream.Close()
+			return
+		}
+		if err := writeAckExt(stream, ProtocolVersion, FlagResume, AckOK, &token); err != nil {
+			backend.Close()
+			stream.Close()
+			return
+		}
+		link := NewResumableLink(LinkOptions{
+			Server: true,
+			Token:  token,
+			Logf:   logf,
+		}, stream)
+		link.SetOnClosed(func() { unregisterLink(token, link) })
+		registerLink(token, link)
+		s := &serverSession{
+			backend:       backend,
+			logf:          logf,
+			manifest:      manifest,
+			ring:          NewSessionRing(SessionRingBytes),
+			framing:       NewFramingState(),
+			manifestCount: len(manifest),
+			link:          link,
+			reader:        link,
+			writer:        link,
+		}
+		s.serve()
 		return
 	}
 
+	backend, derr := dial()
+	if derr != nil {
+		writeAckExt(stream, ProtocolVersion, 0, AckBackendFailure, nil)
+		logf("cannot reach minecraft server: %v", derr)
+		stream.Close()
+		return
+	}
+	if err := writeAckExt(stream, ProtocolVersion, 0, AckOK, nil); err != nil {
+		backend.Close()
+		stream.Close()
+		return
+	}
 	s := &serverSession{
 		stream:        stream,
 		backend:       backend,
@@ -117,12 +197,55 @@ func Serve(stream io.ReadWriteCloser, backend net.Conn, logf func(string, ...any
 		ring:          NewSessionRing(SessionRingBytes),
 		framing:       NewFramingState(),
 		manifestCount: len(manifest),
+		reader:        stream,
+		writer:        stream,
 	}
 	s.serve()
 }
 
+// handleResume reads a resume prelude on a fresh physical connection and hands
+// it to the matching session.  On success the stream now belongs to that
+// session; this function waits until the physical transport is replaced or the
+// session ends and then returns without closing it (the link already did).
+func handleResume(stream io.ReadWriteCloser, logf func(string, ...any)) {
+	body, err := readWithTimeout(stream, resumeRequestSize, resumeReadTimeout)
+	if err != nil {
+		logf("resume prelude incomplete: %v", err)
+		stream.Close()
+		return
+	}
+	version := binary.BigEndian.Uint16(body[0:2])
+	if version != ResumeVersion {
+		writeResumeAck(stream, ResumeBadVersion, 0)
+		stream.Close()
+		return
+	}
+	var token [16]byte
+	copy(token[:], body[2:18])
+	attempt := binary.BigEndian.Uint64(body[18:26])
+	clientRecv := int64(binary.BigEndian.Uint64(body[26:34]))
+	link := lookupLink(token)
+	if link == nil {
+		writeResumeAck(stream, ResumeUnknown, 0)
+		stream.Close()
+		return
+	}
+	status, done := link.AcceptResume(stream, attempt, clientRecv)
+	if status != ResumeOK {
+		writeResumeAck(stream, status, 0)
+		stream.Close()
+		return
+	}
+	if done != nil {
+		<-done
+	}
+}
+
 type serverSession struct {
-	stream        io.ReadWriteCloser
+	stream        io.ReadWriteCloser // non-resumable physical stream, nil for resumable sessions
+	reader        io.Reader
+	writer        io.Writer
+	link          *ResumableLink // nil for plain (non-resumable) sessions
 	backend       net.Conn
 	logf          func(string, ...any)
 	manifest      map[Hash]struct{}
@@ -179,19 +302,51 @@ func readHello(stream io.Reader) (version uint16, flags uint32, manifest map[Has
 	return version, flags, manifest, count, true
 }
 
-func writeAck(w io.Writer, version uint16, flags uint32, status byte) error {
-	var ack [11]byte
+func writeAckExt(w io.Writer, version uint16, flags uint32, status byte, token *[16]byte) error {
+	var ack [11 + 16]byte
 	copy(ack[0:4], MagicAck)
 	binary.BigEndian.PutUint16(ack[4:6], version)
 	binary.BigEndian.PutUint32(ack[6:10], flags)
 	ack[10] = status
-	_, err := w.Write(ack[:])
+	n := 11
+	if token != nil {
+		copy(ack[11:27], token[:])
+		n = 27
+	}
+	_, err := w.Write(ack[:n])
 	return err
 }
 
+func (s *serverSession) readRecord(rr *RecordReader) ([]byte, error) {
+	for {
+		plain, err := rr.ReadRecord()
+		if err == nil {
+			if s.link != nil {
+				s.link.CommitRead(rr.BytesRead)
+			}
+			return plain, nil
+		}
+		if s.link != nil && errors.Is(err, ErrLinkInterrupt) {
+			if werr := s.link.WaitRecovered(); werr != nil {
+				return nil, werr
+			}
+			continue
+		}
+		return nil, err
+	}
+}
+
+func (s *serverSession) closeLinkOrStream() {
+	if s.link != nil {
+		s.link.CloseNow()
+	} else if s.stream != nil {
+		s.stream.Close()
+	}
+}
+
 func (s *serverSession) serve() {
-	writer := NewRecordWriter(s.stream)
-	reader := NewRecordReader(s.stream)
+	writer := NewRecordWriter(s.writer)
+	reader := NewRecordReader(s.reader)
 
 	downCh := make(chan error, 1)
 	upCh := make(chan error, 1)
@@ -232,6 +387,11 @@ func (s *serverSession) serve() {
 			(first == errRawSwitch && second == errEncryptionRequest)) {
 			s.logf("switching to opaque raw passthrough (online-mode backend)")
 			s.logStats()
+			if s.link != nil {
+				s.link.DisableRecovery()
+				pipeBoth(&linkStream{link: s.link}, s.backend, nil)
+				return
+			}
 			pipeBoth(s.stream, s.backend, nil)
 			return
 		}
@@ -240,7 +400,7 @@ func (s *serverSession) serve() {
 		} else {
 			s.logf("raw switch timed out waiting for the other direction (first=%v)", first)
 		}
-		s.stream.Close()
+		s.closeLinkOrStream()
 		s.backend.Close()
 		if !ok {
 			waitOther(2 * time.Second)
@@ -249,10 +409,27 @@ func (s *serverSession) serve() {
 		return
 	}
 
+	if first == errBackendBye && s.link != nil {
+		s.logf("session ended: backend closed")
+		s.link.CloseGraceful(5 * time.Second)
+		s.backend.Close()
+		waitOther(2 * time.Second)
+		s.logStats()
+		return
+	}
+	if first == errPeerBye {
+		s.logf("session ended: client closed")
+		s.backend.Close()
+		s.closeLinkOrStream()
+		waitOther(2 * time.Second)
+		s.logStats()
+		return
+	}
+
 	s.logf("session ended: %v", first)
 
 	// Unblock the other direction and wait briefly for it to finish.
-	s.stream.Close()
+	s.closeLinkOrStream()
 	s.backend.Close()
 	waitOther(2 * time.Second)
 	s.logStats()
@@ -280,6 +457,13 @@ func (s *serverSession) downlink(writer *RecordWriter) error {
 		mode := s.framing.Mode()
 		payload, err := ReadFrame(backend, mode)
 		if err != nil {
+			if s.link != nil {
+				// Tell the client this is a normal disconnect, not something to
+				// wait for a reconnect on.
+				if byeErr := writer.WriteRecord([]byte{RecordBye}); byeErr == nil {
+					return errBackendBye
+				}
+			}
 			return err
 		}
 		s.stats.BackendRaw += int64(len(payload))
@@ -319,7 +503,7 @@ func (s *serverSession) downlink(writer *RecordWriter) error {
 
 func (s *serverSession) uplink(reader *RecordReader) error {
 	for {
-		plain, err := reader.ReadRecord()
+		plain, err := s.readRecord(reader)
 		if err != nil {
 			return err
 		}
@@ -338,6 +522,8 @@ func (s *serverSession) uplink(reader *RecordReader) error {
 			return errors.New("ktubeel: client sent a reference record")
 		case RecordRawSwitch:
 			return errRawSwitch
+		case RecordBye:
+			return errPeerBye
 		default:
 			return fmt.Errorf("ktubeel: unknown record type %d", plain[0])
 		}
@@ -361,10 +547,23 @@ func (s *serverSession) logStats() {
 	if backendWire > 0 {
 		savedWire = 100 * (1 - float64(s.stats.TunnelOut)/float64(backendWire))
 	}
-	s.logf("stats raw_in=%d client_raw=%d backend_wire=%d tunnel_out=%d refs=%d ref_bytes=%d raw_packets=%d manifest=%d saved_payload=%.1f%% saved_wire=%.1f%%",
+	resumes := int64(0)
+	if s.link != nil {
+		resumes = s.link.Resumptions()
+	}
+	s.logf("stats raw_in=%d client_raw=%d backend_wire=%d tunnel_out=%d refs=%d ref_bytes=%d raw_packets=%d manifest=%d resumes=%d saved_payload=%.1f%% saved_wire=%.1f%%",
 		s.stats.BackendRaw, s.stats.ClientRaw, backendWire, s.stats.TunnelOut, s.stats.Refs, s.stats.RefBytes,
-		s.stats.RawPackets, s.manifestCount, savedPayload, savedWire)
+		s.stats.RawPackets, s.manifestCount, resumes, savedPayload, savedWire)
 }
+
+// linkStream adapts a ResumableLink to io.ReadWriteCloser for pipeBoth.
+type linkStream struct {
+	link *ResumableLink
+}
+
+func (c *linkStream) Read(p []byte) (int, error)  { return c.link.Read(p) }
+func (c *linkStream) Write(p []byte) (int, error) { return c.link.Write(p) }
+func (c *linkStream) Close() error                { c.link.CloseNow(); return nil }
 
 // pipeBoth copies bytes verbatim in both directions and returns when either
 // side closes.  clientFirst, when non-nil, is replayed ahead of stream bytes in

@@ -163,16 +163,17 @@ func serveTCP(listener net.Listener, targetAddr string, logger *log.Logger) {
 }
 
 func serveTCPConn(client net.Conn, targetAddr string, logger *log.Logger) {
-	backend, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
-	if err != nil {
-		logger.Printf("tcp dial %s: %v", targetAddr, err)
-		client.Close()
-		return
-	}
 	logf := func(format string, args ...any) {
 		logger.Printf("tcp "+format, args...)
 	}
-	ktubeel.Serve(client, backend, logf)
+	ktubeel.ServeStream(client, func() (net.Conn, error) {
+		backend, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+		if err != nil {
+			logger.Printf("tcp dial %s: %v", targetAddr, err)
+			return nil, err
+		}
+		return backend, nil
+	}, logf)
 }
 
 func splitList(s string) []string {

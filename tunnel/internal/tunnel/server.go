@@ -106,10 +106,13 @@ type session struct {
 	addr atomic.Pointer[net.UDPAddr]
 
 	stream *kcp.Stream
+	tcpMu  sync.Mutex
 	tcp    net.Conn
-	keys   *proto.Keys
-	nonceC []byte
-	nonceS []byte
+	// clientAddr is the address the KCP hello reported for PROXY protocol.
+	clientAddr string
+	keys       *proto.Keys
+	nonceC     []byte
+	nonceS     []byte
 	// ackData is the MAC (ModePSK) or the server public key (ModeECDH) that
 	// goes into every HELLO_ACK for this channel.
 	ackData []byte
@@ -668,35 +671,14 @@ func (s *Server) handleHello(pkt proto.Packet, from *net.UDPAddr) {
 		return
 	}
 
-	tcp, err := net.DialTimeout("tcp", s.cfg.Target, 3*time.Second)
-	if err != nil {
-		s.logf("cannot reach minecraft server at %s: %v", s.cfg.Target, err)
-		bye := proto.AppendHeader(nil, proto.TypeBye, pkt.Conv, 0)
-		s.writeTo(from, bye)
-		return
-	}
-	if tc, ok := tcp.(*net.TCPConn); ok {
-		tc.SetNoDelay(true)
-	}
-	if s.cfg.ProxyProtocol && hello.ClientAddr != "" {
-		if header := proxyHeader(hello.ClientAddr, s.cfg.Target); header != "" {
-			if _, err := tcp.Write([]byte(header)); err != nil {
-				s.logf("cannot send proxy header for conv %08x: %v", pkt.Conv, err)
-				tcp.Close()
-				return
-			}
-			s.logf("conv %08x reports %s", pkt.Conv, hello.ClientAddr)
-		}
-	}
-
 	nonceS := proto.Rand(16)
 	sess := &session{
-		srv:     s,
-		conv:    pkt.Conv,
-		tcp:     tcp,
-		nonceC:  hello.Nonce,
-		nonceS:  nonceS,
-		created: time.Now(),
+		srv:        s,
+		conv:       pkt.Conv,
+		clientAddr: hello.ClientAddr,
+		nonceC:     hello.Nonce,
+		nonceS:     nonceS,
+		created:    time.Now(),
 	}
 
 	switch hello.Mode {
@@ -706,7 +688,6 @@ func (s *Server) handleHello(pkt proto.Packet, from *net.UDPAddr) {
 	case proto.ModeECDH:
 		shared, err := eph.Shared(hello.Data)
 		if err != nil {
-			tcp.Close()
 			return
 		}
 		sess.keys = proto.DeriveKeysFromSecret(shared, hello.Nonce, nonceS)
@@ -797,17 +778,54 @@ func (c streamConn) Close() error                { return c.s.Close() }
 
 // serve runs the Ktubeel gateway protocol on this channel. A client that does
 // not open with the Ktubeel hello is bridged byte for byte, exactly like a
-// plain Tuberl channel.
+// plain Tuberl channel. The Minecraft backend is dialled on demand so a resume
+// channel (KTUR) can be handed to an existing session without opening a new
+// backend connection.
 func (sess *session) serve() {
 	defer sess.finish()
-	ktubeel.Serve(streamConn{sess.stream}, sess.tcp, sess.srv.logf)
+	srv := sess.srv
+	ktubeel.ServeStream(streamConn{sess.stream}, func() (net.Conn, error) {
+		tcp, err := net.DialTimeout("tcp", srv.cfg.Target, 3*time.Second)
+		if err != nil {
+			srv.logf("cannot reach minecraft server at %s: %v", srv.cfg.Target, err)
+			return nil, err
+		}
+		if tc, ok := tcp.(*net.TCPConn); ok {
+			tc.SetNoDelay(true)
+		}
+		if srv.cfg.ProxyProtocol && sess.clientAddr != "" {
+			if header := proxyHeader(sess.clientAddr, srv.cfg.Target); header != "" {
+				if _, err := tcp.Write([]byte(header)); err != nil {
+					srv.logf("cannot send proxy header for conv %08x: %v", sess.conv, err)
+					tcp.Close()
+					return nil, err
+				}
+				srv.logf("conv %08x reports %s", sess.conv, sess.clientAddr)
+			}
+		}
+		return tcp, nil
+	}, srv.logf)
+}
+
+func (sess *session) setTCP(c net.Conn) {
+	sess.tcpMu.Lock()
+	sess.tcp = c
+	sess.tcpMu.Unlock()
+}
+
+func (sess *session) closeTCP() {
+	sess.tcpMu.Lock()
+	if sess.tcp != nil {
+		sess.tcp.Close()
+	}
+	sess.tcpMu.Unlock()
 }
 
 func (sess *session) finish() {
 	if sess.closed.Swap(true) {
 		return
 	}
-	sess.tcp.Close()
+	sess.closeTCP()
 	sess.stream.Close()
 	bye := proto.AppendHeader(nil, proto.TypeBye, sess.conv, 0)
 	if addr := sess.addr.Load(); addr != nil {
@@ -821,7 +839,7 @@ func (sess *session) close() {
 	if sess.closed.Swap(true) {
 		return
 	}
-	sess.tcp.Close()
+	sess.closeTCP()
 	sess.stream.Close()
 }
 

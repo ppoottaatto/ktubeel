@@ -20,6 +20,9 @@ const (
 	// RecordRawSwitch tells the peer that the rest of the stream is opaque
 	// bytes (used after an Encryption Request / Encryption Response exchange).
 	RecordRawSwitch byte = 0x03
+	// RecordBye marks a clean end of a resumable session so the peer closes
+	// instead of waiting for a reconnect.
+	RecordBye byte = 0x04
 )
 
 const (

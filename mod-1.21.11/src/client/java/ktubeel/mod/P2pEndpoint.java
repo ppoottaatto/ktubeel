@@ -97,6 +97,9 @@ public final class P2pEndpoint {
     /** How long to keep retrying a probe channel before a join is refused. */
     public static final long VERIFY_TIMEOUT_MS = 8_000;
 
+    /** Timeout for rebuilding a tunnel during an in-game reconnect. */
+    public static final long RECONNECT_TIMEOUT_MS = 6_000;
+
     /** How long one channel handshake may take once the path is punched. */
     public static final long CHANNEL_TIMEOUT_MS = 10_000;
 
@@ -324,7 +327,14 @@ public final class P2pEndpoint {
         try {
             P2pClient client = P2pClient.direct(secret, peer);
             LoopbackBridge created = new LoopbackBridge(client, CHANNEL_TIMEOUT_MS, P2pEndpoint::logFailure,
-                    cache(), LOG::info);
+                    cache(), LOG::info, () -> {
+                        try {
+                            return P2pClient.direct(secret, peer);
+                        } catch (IOException error) {
+                            LOG.debug("[ktubeel] cannot rebuild direct tunnel: {}", error.getMessage());
+                            return null;
+                        }
+                    });
             BRIDGES.put(key, created);
             return created;
         } catch (IOException e) {
@@ -370,7 +380,14 @@ public final class P2pEndpoint {
                     ? P2pClient.lazy(secret, RENDEZVOUS, CONNECT_TIMEOUT_MS)
                     : P2pClient.establish(secret, RENDEZVOUS, CONNECT_TIMEOUT_MS);
             LoopbackBridge created = new LoopbackBridge(client, CHANNEL_TIMEOUT_MS, P2pEndpoint::logFailure,
-                    cache(), LOG::info);
+                    cache(), LOG::info, () -> {
+                        try {
+                            return P2pClient.establish(secret, RENDEZVOUS, RECONNECT_TIMEOUT_MS);
+                        } catch (IOException error) {
+                            LOG.debug("[ktubeel] cannot rebuild rendezvous tunnel: {}", error.getMessage());
+                            return null;
+                        }
+                    });
             BRIDGES.put(key, created);
             if (deferred) {
                 // Start the STUN/rendezvous/punch work now, not when the server

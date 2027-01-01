@@ -102,7 +102,7 @@ func Parse(b []byte) (Packet, error) {
 
 // PSKKey derives the 32 byte root key from the shared passphrase.
 func PSKKey(psk string) []byte {
-	h := sha256.Sum256([]byte("ktubeel-psk-v1|" + psk))
+	h := sha256.Sum256([]byte("tuberl-psk-v1|" + psk))
 	return h[:]
 }
 

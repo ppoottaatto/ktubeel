@@ -15,7 +15,7 @@ import java.util.function.Consumer;
  * Client endpoint of the Ktubeel stream protocol.
  *
  * <p>It sits between the local Minecraft connection (vanilla TCP bytes, read
- * and written by the game) and the tunnel stream (KCP), and is completely
+ * and written by the game) and the transport to the gateway, and is completely
  * independent of the game: the game keeps using the vanilla protocol and
  * encryption, while this class re-encodes the same packet stream so the gateway
  * can compress and deduplicate it.</p>
@@ -24,6 +24,8 @@ import java.util.function.Consumer;
  * <ol>
  *   <li>send the {@code KTUB} hello with the manifest of hashes the client has
  *       cached on disk, and wait a short time for the gateway's ack;</li>
+ *   <li>if both sides support resume, wrap the transport in a
+ *       {@link ResumableLink} using the gateway's session token;</li>
  *   <li>forward serverbound frames as raw packet records and decode the
  *       clientbound records, resolving references from the session ring or the
  *       disk cache;</li>
@@ -54,8 +56,9 @@ public final class KtubeelSession {
 
     private final BufferedInputStream localIn;
     private final OutputStream localOut;
-    private final BufferedInputStream tunnelIn;
+    private final InputStream tunnelIn;
     private final OutputStream tunnelOut;
+    private final ResumableLink link;
     private final PayloadCache cache;
     private final Runnable onAbort;
     private final Consumer<String> log;
@@ -67,12 +70,13 @@ public final class KtubeelSession {
     private final AtomicBoolean aborted = new AtomicBoolean();
 
     private KtubeelSession(BufferedInputStream localIn, OutputStream localOut,
-                           BufferedInputStream tunnelIn, OutputStream tunnelOut,
+                           InputStream tunnelIn, OutputStream tunnelOut, ResumableLink link,
                            PayloadCache cache, Runnable onAbort, Consumer<String> log) {
         this.localIn = localIn;
         this.localOut = localOut;
         this.tunnelIn = tunnelIn;
         this.tunnelOut = tunnelOut;
+        this.link = link;
         this.cache = cache;
         this.onAbort = onAbort == null ? () -> {
         } : onAbort;
@@ -81,15 +85,7 @@ public final class KtubeelSession {
     }
 
     /**
-     * Runs one Ktubeel connection until either side closes.
-     *
-     * @param localIn    bytes from the local Minecraft client
-     * @param localOut   bytes towards the local Minecraft client
-     * @param tunnelIn   bytes from the tunnel stream
-     * @param tunnelOut  bytes towards the tunnel stream
-     * @param cache      disk payload cache, or null for an in-memory session only
-     * @param onAbort    called to unblock both directions when one direction ends
-     * @param log        diagnostics sink, may be null
+     * Runs one Ktubeel connection over plain streams (no session recovery).
      */
     public static void run(InputStream localIn, OutputStream localOut,
                            InputStream tunnelIn, OutputStream tunnelOut,
@@ -108,14 +104,74 @@ public final class KtubeelSession {
                            InputStream tunnelIn, OutputStream tunnelOut,
                            PayloadCache cache, Runnable onAbort, Consumer<String> log,
                            long handshakeTimeoutMs) throws IOException {
-        BufferedInputStream local = new BufferedInputStream(localIn, 65536);
-        BufferedInputStream tunnel = new BufferedInputStream(tunnelIn, 65536);
-        KtubeelSession session = new KtubeelSession(local, localOut, tunnel, tunnelOut, cache, onAbort, log);
-        session.handshake(handshakeTimeoutMs);
-        session.serve();
+        LinkTransport transport = new LinkTransport() {
+            @Override
+            public InputStream in() {
+                return tunnelIn;
+            }
+
+            @Override
+            public OutputStream out() {
+                return tunnelOut;
+            }
+
+            @Override
+            public void close() {
+                closeQuietly(tunnelOut);
+                closeQuietly(tunnelIn);
+            }
+        };
+        run(localIn, localOut, transport, null, cache, onAbort, log, handshakeTimeoutMs);
     }
 
-    private void handshake(long timeoutMs) throws IOException {
+    /**
+     * Runs one Ktubeel connection over a swappable transport.
+     *
+     * @param tunnel     the initial physical transport
+     * @param reopen     opens replacement transports for resume, or null to
+     *                   disable session recovery
+     * @param onAbort    called to unblock both directions when one direction ends
+     */
+    public static void run(InputStream localIn, OutputStream localOut,
+                           LinkTransport tunnel, LinkTransport.Opener reopen,
+                           PayloadCache cache, Runnable onAbort, Consumer<String> log,
+                           long handshakeTimeoutMs) throws IOException {
+        BufferedInputStream local = new BufferedInputStream(localIn, 65536);
+        KtubeelSession probe = new KtubeelSession(local, localOut, tunnel.in(), tunnel.out(),
+                null, cache, onAbort, log);
+        ResumableLink link;
+        if (reopen != null) {
+            byte[] token = probe.handshake(handshakeTimeoutMs, true);
+            if (token != null) {
+                link = ResumableLink.client(token, tunnel, reopen, probe.log);
+                probe = new KtubeelSession(local, localOut, link.input(), link.output(),
+                        link, cache, onAbort, log);
+            } else {
+                // gateway does not support resume: keep using the transport streams
+                link = null;
+            }
+        } else {
+            probe.handshake(handshakeTimeoutMs, false);
+            link = null;
+        }
+        try {
+            probe.serve();
+        } finally {
+            if (link != null) {
+                link.closeNow();
+            } else {
+                closeQuietly(tunnel.in());
+                closeQuietly(tunnel.out());
+            }
+        }
+    }
+
+    /**
+     * Performs the hello/ack exchange on the initial transport.
+     *
+     * @return the 16-byte resume token when requested and granted, else null
+     */
+    private byte[] handshake(long timeoutMs, boolean requestResume) throws IOException {
         List<String> manifest = cache == null ? List.of() : cache.manifest(Ktubeel.MAX_MANIFEST);
         byte[] hello = new byte[4 + 10 + manifest.size() * 16];
         int p = 0;
@@ -123,7 +179,7 @@ public final class KtubeelSession {
         p += 4;
         hello[p++] = (byte) (Ktubeel.PROTOCOL_VERSION >>> 8);
         hello[p++] = (byte) Ktubeel.PROTOCOL_VERSION;
-        // flags (u32) = 0
+        putU32(hello, p, requestResume ? Ktubeel.FLAG_RESUME : 0);
         p += 4;
         putU32(hello, p, manifest.size());
         p += 4;
@@ -142,6 +198,8 @@ public final class KtubeelSession {
             }
         }
         int version = ((ack[4] & 0xff) << 8) | (ack[5] & 0xff);
+        int flags = ((ack[6] & 0xff) << 24) | ((ack[7] & 0xff) << 16)
+                | ((ack[8] & 0xff) << 8) | (ack[9] & 0xff);
         int status = ack[10] & 0xff;
         if (status == Ktubeel.STATUS_VERSION_MISMATCH || version != Ktubeel.PROTOCOL_VERSION) {
             throw new IOException("ktubeel: gateway speaks protocol version " + version
@@ -150,10 +208,20 @@ public final class KtubeelSession {
         if (status == Ktubeel.STATUS_MANIFEST_TOO_LARGE) {
             throw new IOException("ktubeel: gateway rejected the cache manifest (too large)");
         }
+        if (status == Ktubeel.STATUS_BACKEND_UNAVAILABLE) {
+            throw new IOException("ktubeel: gateway cannot reach the Minecraft server");
+        }
         if (status != Ktubeel.STATUS_OK) {
             throw new IOException("ktubeel: gateway refused the session (status " + status + ")");
         }
-        log.accept("ktubeel: session accepted, manifest=" + manifest.size());
+        byte[] token = null;
+        if (requestResume && (flags & Ktubeel.FLAG_RESUME) != 0) {
+            token = new byte[16];
+            McFraming.readFully(tunnelIn, token, 0, token.length);
+        }
+        log.accept("ktubeel: session accepted, manifest=" + manifest.size()
+                + (token != null ? ", resume=true" : ""));
+        return token;
     }
 
     private byte[] readAck(long timeoutMs) throws IOException {
@@ -165,7 +233,8 @@ public final class KtubeelSession {
         IOException[] failure = new IOException[1];
         // The read runs on a helper thread so the same timeout logic works for
         // both KCP streams and plain TCP sockets; closing the transport in the
-        // fallback path unblocks it.
+        // fallback path unblocks it.  The transport must not be wrapped in a
+        // buffered stream here: bytes after the ack belong to the session.
         Thread reader = new Thread(() -> {
             try {
                 McFraming.readFully(tunnelIn, ack, 0, ack.length);
@@ -215,27 +284,62 @@ public final class KtubeelSession {
         Records.Writer writer = new Records.Writer(tunnelOut);
         try {
             while (!aborted.get()) {
-                // The compression mode is sampled after the frame arrived: the
-                // client may switch to compressed framing while this thread is
-                // blocked waiting for its next frame.
-                byte[] payload = McFraming.readFrame(localIn, framing);
+                byte[] payload;
+                try {
+                    // The compression mode is sampled after the frame arrived:
+                    // the client may switch to compressed framing while this
+                    // thread is blocked waiting for its next frame.
+                    payload = McFraming.readFrame(localIn, framing);
+                } catch (IOException localEnd) {
+                    if (link != null && !aborted.get()) {
+                        // A clean local close (player leaves) should end the
+                        // session on the gateway instead of starting recovery.
+                        try {
+                            writer.writeRecord(Ktubeel.RECORD_BYE);
+                            link.closeGraceful(2000L);
+                        } catch (IOException ignored) {
+                            // best effort; the gateway will time out otherwise
+                        }
+                    }
+                    abort();
+                    return;
+                }
                 framing.observeServerbound(payload, 0, payload.length);
                 writer.writeRecord(Ktubeel.RECORD_RAW_PACKET, payload, 0, payload.length);
                 tunnelOut.flush();
                 if (switchPending.get() && isEncryptionResponse(payload)) {
                     writer.writeRecord(Ktubeel.RECORD_RAW_SWITCH);
                     tunnelOut.flush();
-                    if (log != null) {
-                        log.accept("ktubeel: encryption response sent, switching to raw passthrough");
+                    if (link != null) {
+                        link.disableRecovery();
                     }
+                    log.accept("ktubeel: encryption response sent, switching to raw passthrough");
                     copy(localIn, tunnelOut);
                     abort();
                     return;
                 }
             }
         } catch (IOException e) {
-            // Local side closed or the tunnel went away.
+            // Link closed or local side closed.
             abort();
+        }
+    }
+
+    private byte[] readRecordResilient(Records.Reader reader) throws IOException {
+        while (true) {
+            try {
+                byte[] record = reader.readRecord();
+                if (link != null) {
+                    link.commitRead(reader.bytesRead());
+                }
+                return record;
+            } catch (IOException e) {
+                if (link != null && e instanceof ResumableLink.LinkInterruptedException) {
+                    link.awaitRecovered();
+                    continue;
+                }
+                throw e;
+            }
         }
     }
 
@@ -244,7 +348,7 @@ public final class KtubeelSession {
         while (true) {
             byte[] record;
             try {
-                record = reader.readRecord();
+                record = readRecordResilient(reader);
             } catch (EOFException e) {
                 return;
             } catch (IOException e) {
@@ -270,9 +374,10 @@ public final class KtubeelSession {
                 McFraming.writeFrame(localOut, compression, threshold, record, 1, len);
                 localOut.flush();
                 if (encryptionRequest) {
-                    if (log != null) {
-                        log.accept("ktubeel: encryption requested, switching to raw passthrough");
+                    if (link != null) {
+                        link.disableRecovery();
                     }
+                    log.accept("ktubeel: encryption requested, switching to raw passthrough");
                     copy(tunnelIn, localOut);
                     return;
                 }
@@ -293,6 +398,9 @@ public final class KtubeelSession {
                 framing.observe(payload, 0, payload.length);
                 McFraming.writeFrame(localOut, compression, threshold, payload, 0, payload.length);
                 localOut.flush();
+            } else if (type == (Ktubeel.RECORD_BYE & 0xff)) {
+                // The gateway closed the Minecraft connection cleanly.
+                return;
             } else {
                 throw new IOException("ktubeel: unexpected record type " + type);
             }
@@ -322,6 +430,9 @@ public final class KtubeelSession {
                 onAbort.run();
             } catch (RuntimeException ignored) {
                 // best effort
+            }
+            if (link != null) {
+                link.closeNow();
             }
         }
     }
@@ -367,5 +478,16 @@ public final class KtubeelSession {
         b[off + 1] = (byte) (value >>> 16);
         b[off + 2] = (byte) (value >>> 8);
         b[off + 3] = (byte) value;
+    }
+
+    private static void closeQuietly(java.io.Closeable closeable) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (IOException ignored) {
+            // nothing to do
+        }
     }
 }
