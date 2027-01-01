@@ -2,6 +2,8 @@
 
 Ktubeel 是一个面向 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 项目：服务端只需要一个独立的 Go 网关进程（`ktubeeld`），插件服本身不用装任何服务端模组；玩家客户端装一个 Fabric 模组，就能在 UDP 隧道或 TCP 连接上获得类似 Keel 的重复包去重与流式压缩收益。
 
+> **重要前提：Minecraft 服务端必须关闭在线模式（`server.properties` 里 `online-mode=false`）。** 开启在线模式时登录阶段会协商端到端加密，网关只能看到密文，Ktubeel 自动回退为原始字节透传，能正常进服但没有压缩/引用/缓存优化。
+
 ## 下载
 
 | 文件 | 说明 |
@@ -71,7 +73,7 @@ IPv6 直连:tcp:my-secret
 
 - 客户端模组：Fabric，Minecraft 26.3（Java 25 / Loader ≥ 0.20.1）与 1.21.11（Java 21 / Loader ≥ 0.16.14）。
 - 不修改 Minecraft 的网络栈与数据包内容，可与 Sodium、ReplayMod、Fabric API 等模组共存。
-- 正版验证（`online-mode=true`）后端：连接自动回退为纯字节透传，能正常游戏但没有包级优化与会话恢复。
+- 在线模式（`online-mode=true`）后端：连接自动回退为纯字节透传，能正常游戏但没有包级优化与会话恢复。
 - 服务端旧版 `tuberld` 或普通 Minecraft 服务端：模组自动退回纯字节透传，可正常连接（无压缩）。
 - 会话恢复仅适用于 Ktubeel 记录层生效的连接；原始透传与在线模式回退后的连接不支持恢复，超过约 15 秒恢复窗口后按正常断线处理。
 
