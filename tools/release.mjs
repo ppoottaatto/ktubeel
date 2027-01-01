@@ -7,9 +7,9 @@
 //  - each run replaces only the release and tag it publishes; every other
 //    release is left untouched;
 //  - the release description lives in docs/RELEASE.md (current version) or
-//    docs/RELEASE-1.0.0.md (the v1.0.0 snapshot) and must read as a complete
-//    introduction for someone who has never seen the project, never as a
-//    changelog against the previous build;
+//    docs/RELEASE-1.0.0.md (the v1.0.0 snapshot) and is written as the first
+//    update log to v1.1.0: what 1.1.0 adds, improves and fixes relative to
+//    1.0.0, plus compatibility and downloads;
 //  - every release carries the same six assets: two mod jars and four gateway
 //    binaries, all built by GitHub Actions.
 //
