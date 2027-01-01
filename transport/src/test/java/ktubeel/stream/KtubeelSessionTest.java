@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -251,13 +252,105 @@ class KtubeelSessionTest {
         }
     }
 
+    @Test
+    void sessionDecodesBatchRecordsWhenNegotiated() throws Exception {
+        try (Harness h = new Harness(null)) {
+            InputStream gwIn = new BufferedInputStream(h.gwFromBridge, 65536);
+            OutputStream gwOut = h.gwToBridge;
+            InputStream mcIn = new BufferedInputStream(h.mcFromBridge, 65536);
+
+            assertEquals(List.of(), readHello(gwIn));
+            writeAck(gwOut, Ktubeel.PROTOCOL_VERSION, Ktubeel.FLAG_BATCH, Ktubeel.STATUS_OK);
+
+            Records.Writer gw = new Records.Writer(gwOut);
+            byte[] first = {0x0A, 1, 2, 3};
+            byte[] second = {0x0B, 4, 5, 6, 7};
+            gw.writeRecord(batchOf(first, second));
+            gwOut.flush();
+
+            McFraming.State mc = new McFraming.State();
+            assertArrayEquals(first, McFraming.readFrame(mcIn, false, -1));
+            assertArrayEquals(second, McFraming.readFrame(mcIn, false, -1));
+
+            h.mcToBridge.close();
+            h.awaitSession();
+            assertNull(h.error, "session ended with error: " + h.error);
+        }
+    }
+
+    @Test
+    void sessionBatchesServerboundFramesWhenNegotiated() throws Exception {
+        try (Harness h = new Harness(null)) {
+            InputStream gwIn = new BufferedInputStream(h.gwFromBridge, 65536);
+            OutputStream gwOut = h.gwToBridge;
+
+            assertEquals(List.of(), readHello(gwIn));
+            writeAck(gwOut, Ktubeel.PROTOCOL_VERSION, Ktubeel.FLAG_BATCH, Ktubeel.STATUS_OK);
+
+            byte[] first = {0x0A, 1, 2, 3};
+            byte[] second = {0x0B, 4, 5};
+            byte[] third = {0x0C};
+            ByteArrayOutputStream frames = new ByteArrayOutputStream();
+            McFraming.writeFrame(frames, false, -1, first, 0, first.length);
+            McFraming.writeFrame(frames, false, -1, second, 0, second.length);
+            McFraming.writeFrame(frames, false, -1, third, 0, third.length);
+            // Deliver all three frames in one write so they are available to
+            // the uplink loop well inside the batch delay window.
+            h.mcToBridge.write(frames.toByteArray());
+            h.mcToBridge.flush();
+
+            Records.Reader reader = new Records.Reader(gwIn);
+            byte[] record = reader.readRecord();
+            assertEquals(Ktubeel.RECORD_BATCH, record[0]);
+            List<byte[]> entries = parseBatch(record);
+            assertEquals(3, entries.size());
+            assertArrayEquals(first, entries.get(0));
+            assertArrayEquals(second, entries.get(1));
+            assertArrayEquals(third, entries.get(2));
+
+            h.mcToBridge.close();
+            h.awaitSession();
+            assertNull(h.error, "session ended with error: " + h.error);
+        }
+    }
+
+    private static byte[] batchOf(byte[]... payloads) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(Ktubeel.RECORD_BATCH);
+        for (byte[] payload : payloads) {
+            out.write(Ktubeel.RECORD_RAW_PACKET);
+            int len = payload.length;
+            out.write((len >>> 24) & 0xff);
+            out.write((len >>> 16) & 0xff);
+            out.write((len >>> 8) & 0xff);
+            out.write(len & 0xff);
+            out.write(payload, 0, payload.length);
+        }
+        return out.toByteArray();
+    }
+
+    private static List<byte[]> parseBatch(byte[] plain) {
+        List<byte[]> entries = new ArrayList<>();
+        int p = 1;
+        while (p < plain.length) {
+            int type = plain[p] & 0xff;
+            assertEquals(Ktubeel.RECORD_RAW_PACKET, type);
+            int len = ((plain[p + 1] & 0xff) << 24) | ((plain[p + 2] & 0xff) << 16)
+                    | ((plain[p + 3] & 0xff) << 8) | (plain[p + 4] & 0xff);
+            p += 5;
+            entries.add(Arrays.copyOfRange(plain, p, p + len));
+            p += len;
+        }
+        return entries;
+    }
+
     private static List<String> readHello(InputStream gwIn) throws IOException {
         byte[] head = new byte[14];
         McFraming.readFully(gwIn, head, 0, 14);
         assertArrayEquals(Ktubeel.MAGIC_HELLO, Arrays.copyOfRange(head, 0, 4));
         int version = ((head[4] & 0xff) << 8) | (head[5] & 0xff);
         assertEquals(Ktubeel.PROTOCOL_VERSION, version);
-        assertEquals(0, ((head[6] & 0xff) << 24) | ((head[7] & 0xff) << 16) | ((head[8] & 0xff) << 8) | (head[9] & 0xff));
+        assertEquals(Ktubeel.FLAG_BATCH, ((head[6] & 0xff) << 24) | ((head[7] & 0xff) << 16) | ((head[8] & 0xff) << 8) | (head[9] & 0xff));
         int count = ((head[10] & 0xff) << 24) | ((head[11] & 0xff) << 16) | ((head[12] & 0xff) << 8) | (head[13] & 0xff);
         List<String> hashes = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
@@ -269,10 +362,18 @@ class KtubeelSessionTest {
     }
 
     private static void writeAck(OutputStream gwOut, int version, int status) throws IOException {
+        writeAck(gwOut, version, 0, status);
+    }
+
+    private static void writeAck(OutputStream gwOut, int version, int flags, int status) throws IOException {
         byte[] ack = new byte[11];
         System.arraycopy(Ktubeel.MAGIC_ACK, 0, ack, 0, 4);
         ack[4] = (byte) (version >>> 8);
         ack[5] = (byte) version;
+        ack[6] = (byte) (flags >>> 24);
+        ack[7] = (byte) (flags >>> 16);
+        ack[8] = (byte) (flags >>> 8);
+        ack[9] = (byte) flags;
         ack[10] = (byte) status;
         gwOut.write(ack);
         gwOut.flush();

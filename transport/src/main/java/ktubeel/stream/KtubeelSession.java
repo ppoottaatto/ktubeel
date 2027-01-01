@@ -10,6 +10,10 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -43,6 +47,25 @@ import java.util.function.Consumer;
  */
 public final class KtubeelSession {
 
+    /** Shared timer for flushing partially filled uplink batches. */
+    private static final ScheduledExecutorService BATCH_SCHEDULER =
+            Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "ktubeel-batch");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    /** Result of the hello/ack exchange. */
+    private static final class Handshake {
+        final byte[] token;
+        final boolean batch;
+
+        Handshake(byte[] token, boolean batch) {
+            this.token = token;
+            this.batch = batch;
+        }
+    }
+
     /**
      * Thrown when the peer does not speak the Ktubeel protocol (an old
      * gateway, a plain Minecraft server, ...). The caller should close the
@@ -65,6 +88,7 @@ public final class KtubeelSession {
     private final Runnable onAbort;
     private final Consumer<String> log;
     private final SessionStats stats;
+    private final boolean batch;
 
     private final McFraming.State framing = new McFraming.State();
     private final SessionRing ring = new SessionRing(Ktubeel.SESSION_RING_BYTES);
@@ -75,7 +99,7 @@ public final class KtubeelSession {
     private KtubeelSession(BufferedInputStream localIn, OutputStream localOut,
                            InputStream tunnelIn, OutputStream tunnelOut, ResumableLink link,
                            PayloadCache cache, Runnable onAbort, Consumer<String> log,
-                           SessionStats stats) {
+                           SessionStats stats, boolean batch) {
         this.localIn = localIn;
         this.localOut = localOut;
         this.tunnelIn = tunnelIn;
@@ -87,6 +111,7 @@ public final class KtubeelSession {
         this.log = log == null ? message -> {
         } : log;
         this.stats = stats;
+        this.batch = batch;
     }
 
     /**
@@ -168,19 +193,22 @@ public final class KtubeelSession {
                                    long handshakeTimeoutMs, SessionStats stats) throws IOException {
         BufferedInputStream local = new BufferedInputStream(localIn, 65536);
         KtubeelSession probe = new KtubeelSession(local, localOut, tunnel.in(), tunnel.out(),
-                null, cache, onAbort, log, stats);
+                null, cache, onAbort, log, stats, false);
+        boolean batch;
         ResumableLink link;
         if (reopen != null) {
-            byte[] token = probe.handshake(handshakeTimeoutMs, true);
-            if (token != null) {
-                link = ResumableLink.client(token, tunnel, reopen, probe.log);
+            Handshake hs = probe.handshake(handshakeTimeoutMs, true);
+            batch = hs.batch;
+            if (hs.token != null) {
+                link = ResumableLink.client(hs.token, tunnel, reopen, probe.log);
                 stats.attachLink(link);
             } else {
                 // gateway does not support resume: keep using the transport streams
                 link = null;
             }
         } else {
-            probe.handshake(handshakeTimeoutMs, false);
+            Handshake hs = probe.handshake(handshakeTimeoutMs, false);
+            batch = hs.batch;
             link = null;
         }
         InputStream trackedIn;
@@ -193,7 +221,7 @@ public final class KtubeelSession {
             trackedOut = new CountingOutput(tunnel.out(), stats);
         }
         probe = new KtubeelSession(local, localOut, trackedIn, trackedOut,
-                link, cache, onAbort, log, stats);
+                link, cache, onAbort, log, stats, batch);
         try {
             probe.serve();
         } finally {
@@ -259,9 +287,9 @@ public final class KtubeelSession {
     /**
      * Performs the hello/ack exchange on the initial transport.
      *
-     * @return the 16-byte resume token when requested and granted, else null
+     * @return the granted resume token (or null) and whether batching is on
      */
-    private byte[] handshake(long timeoutMs, boolean requestResume) throws IOException {
+    private Handshake handshake(long timeoutMs, boolean requestResume) throws IOException {
         List<String> manifest = cache == null ? List.of() : cache.manifest(Ktubeel.MAX_MANIFEST);
         byte[] hello = new byte[4 + 10 + manifest.size() * 16];
         int p = 0;
@@ -269,7 +297,7 @@ public final class KtubeelSession {
         p += 4;
         hello[p++] = (byte) (Ktubeel.PROTOCOL_VERSION >>> 8);
         hello[p++] = (byte) Ktubeel.PROTOCOL_VERSION;
-        putU32(hello, p, requestResume ? Ktubeel.FLAG_RESUME : 0);
+        putU32(hello, p, (requestResume ? Ktubeel.FLAG_RESUME : 0) | Ktubeel.FLAG_BATCH);
         p += 4;
         putU32(hello, p, manifest.size());
         p += 4;
@@ -309,9 +337,11 @@ public final class KtubeelSession {
             token = new byte[16];
             McFraming.readFully(tunnelIn, token, 0, token.length);
         }
+        boolean batch = (flags & Ktubeel.FLAG_BATCH) != 0;
         log.accept("ktubeel: session accepted, manifest=" + manifest.size()
-                + (token != null ? ", resume=true" : ""));
-        return token;
+                + (token != null ? ", resume=true" : "")
+                + (batch ? ", batch=true" : ""));
+        return new Handshake(token, batch);
     }
 
     private byte[] readAck(long timeoutMs) throws IOException {
@@ -372,6 +402,7 @@ public final class KtubeelSession {
 
     private void uplink() {
         Records.Writer writer = new Records.Writer(tunnelOut);
+        BatchUplink batcher = batch ? new BatchUplink(writer, tunnelOut) : null;
         try {
             while (!aborted.get()) {
                 byte[] payload;
@@ -385,22 +416,40 @@ public final class KtubeelSession {
                         // A clean local close (player leaves) should end the
                         // session on the gateway instead of starting recovery.
                         try {
+                            if (batcher != null) {
+                                batcher.flush();
+                            }
                             writer.writeRecord(Ktubeel.RECORD_BYE);
+                            tunnelOut.flush();
                             link.closeGraceful(2000L);
                         } catch (IOException ignored) {
                             // best effort; the gateway will time out otherwise
                         }
+                    }
+                    if (batcher != null) {
+                        batcher.cancel();
                     }
                     abort();
                     return;
                 }
                 framing.observeServerbound(payload, 0, payload.length);
                 stats.addBaselineTx(payload.length);
-                writer.writeRecord(Ktubeel.RECORD_RAW_PACKET, payload, 0, payload.length);
-                tunnelOut.flush();
-                if (switchPending.get() && isEncryptionResponse(payload)) {
+                boolean encryptionResponse = switchPending.get() && isEncryptionResponse(payload);
+                if (batcher != null) {
+                    batcher.addRaw(payload, 0, payload.length);
+                } else {
+                    writer.writeRecord(Ktubeel.RECORD_RAW_PACKET, payload, 0, payload.length);
+                    tunnelOut.flush();
+                }
+                if (encryptionResponse) {
+                    if (batcher != null) {
+                        batcher.flush();
+                    }
                     writer.writeRecord(Ktubeel.RECORD_RAW_SWITCH);
                     tunnelOut.flush();
+                    if (batcher != null) {
+                        batcher.cancel();
+                    }
                     if (link != null) {
                         link.disableRecovery();
                     }
@@ -412,6 +461,9 @@ public final class KtubeelSession {
                 }
             }
         } catch (IOException e) {
+            if (batcher != null) {
+                batcher.cancel();
+            }
             // Link closed or local side closed.
             abort();
         }
@@ -451,55 +503,219 @@ public final class KtubeelSession {
             }
             int type = record[0] & 0xff;
             if (type == (Ktubeel.RECORD_RAW_PACKET & 0xff)) {
-                int len = record.length - 1;
-                stats.addBaselineRx(len);
-                // The mode in effect for THIS frame is the mode before its own
-                // effect (a Set Compression frame is itself uncompressed).
-                boolean compression = framing.compression();
-                int threshold = framing.threshold();
-                boolean encryptionRequest = framing.observe(record, 1, len);
-                if (encryptionRequest) {
-                    switchPending.set(true);
-                }
-                if (framing.loginDone() && PayloadCache.isCacheable(len)) {
-                    remember(record, 1, len);
-                }
-                McFraming.writeFrame(localOut, compression, threshold, record, 1, len);
-                localOut.flush();
-                if (encryptionRequest) {
-                    if (link != null) {
-                        link.disableRecovery();
-                    }
-                    stats.markRawFallback();
-                    log.accept("ktubeel: encryption requested, switching to raw passthrough");
-                    copy(tunnelIn, localOut);
+                if (!deliverRawPacket(record, 1, record.length - 1)) {
                     return;
                 }
             } else if (type == (Ktubeel.RECORD_REF & 0xff)) {
-                if (record.length != 1 + 16) {
-                    throw new IOException("ktubeel: malformed reference record");
+                deliverReference(record, 1);
+            } else if (type == (Ktubeel.RECORD_BATCH & 0xff)) {
+                if (!batch) {
+                    throw new IOException("ktubeel: unexpected batch record");
                 }
-                String hash = Hashes.fromBytes(record, 1);
-                byte[] payload = sessionPayloads.get(hash);
-                if (payload == null && cache != null) {
-                    payload = cache.get(hash);
+                if (record.length == 1) {
+                    throw new IOException("ktubeel: empty batch record");
                 }
-                if (payload == null) {
-                    throw new IOException("ktubeel: gateway referenced a packet that is not cached: " + hash);
+                int p = 1;
+                while (p < record.length) {
+                    if (p + 5 > record.length) {
+                        throw new IOException("ktubeel: truncated batch entry");
+                    }
+                    int subType = record[p] & 0xff;
+                    long len = Records.getU32(record, p + 1);
+                    p += 5;
+                    if (len < 0 || len > record.length - p) {
+                        throw new IOException("ktubeel: invalid batch entry length " + len);
+                    }
+                    int bodyLen = (int) len;
+                    if (subType == (Ktubeel.RECORD_RAW_PACKET & 0xff)) {
+                        if (!deliverRawPacket(record, p, bodyLen)) {
+                            return;
+                        }
+                    } else if (subType == (Ktubeel.RECORD_REF & 0xff)) {
+                        if (bodyLen != 16) {
+                            throw new IOException("ktubeel: malformed reference entry");
+                        }
+                        deliverReference(record, p);
+                    } else {
+                        throw new IOException("ktubeel: invalid batch entry type " + subType);
+                    }
+                    p += bodyLen;
                 }
-                stats.addBaselineRx(payload.length);
-                stats.addReference(payload.length);
-                boolean compression = framing.compression();
-                int threshold = framing.threshold();
-                framing.observe(payload, 0, payload.length);
-                McFraming.writeFrame(localOut, compression, threshold, payload, 0, payload.length);
-                localOut.flush();
             } else if (type == (Ktubeel.RECORD_BYE & 0xff)) {
                 // The gateway closed the Minecraft connection cleanly.
                 return;
             } else {
                 throw new IOException("ktubeel: unexpected record type " + type);
             }
+        }
+    }
+
+    /**
+     * Delivers one clientbound packet payload to the game.
+     *
+     * @return false when encryption was requested and the stream switched to
+     *         opaque bytes, so the caller must stop reading records
+     */
+    private boolean deliverRawPacket(byte[] buf, int off, int len) throws IOException {
+        stats.addBaselineRx(len);
+        // The mode in effect for THIS frame is the mode before its own effect
+        // (a Set Compression frame is itself uncompressed).
+        boolean compression = framing.compression();
+        int threshold = framing.threshold();
+        boolean encryptionRequest = framing.observe(buf, off, len);
+        if (encryptionRequest) {
+            switchPending.set(true);
+        }
+        if (framing.loginDone() && PayloadCache.isCacheable(len)) {
+            remember(buf, off, len);
+        }
+        McFraming.writeFrame(localOut, compression, threshold, buf, off, len);
+        localOut.flush();
+        if (encryptionRequest) {
+            if (link != null) {
+                link.disableRecovery();
+            }
+            stats.markRawFallback();
+            log.accept("ktubeel: encryption requested, switching to raw passthrough");
+            copy(tunnelIn, localOut);
+            return false;
+        }
+        return true;
+    }
+
+    private void deliverReference(byte[] buf, int off) throws IOException {
+        String hash = Hashes.fromBytes(buf, off);
+        byte[] payload = sessionPayloads.get(hash);
+        if (payload == null && cache != null) {
+            payload = cache.get(hash);
+        }
+        if (payload == null) {
+            throw new IOException("ktubeel: gateway referenced a packet that is not cached: " + hash);
+        }
+        stats.addBaselineRx(payload.length);
+        stats.addReference(payload.length);
+        boolean compression = framing.compression();
+        int threshold = framing.threshold();
+        framing.observe(payload, 0, payload.length);
+        McFraming.writeFrame(localOut, compression, threshold, payload, 0, payload.length);
+        localOut.flush();
+    }
+
+    /**
+     * Coalesces small serverbound packets into RecordBatch records so their
+     * record headers and DEFLATE streams are shared. A partially filled batch
+     * is flushed after {@link Ktubeel#BATCH_DELAY_MS}.
+     */
+    private final class BatchUplink {
+        private final Records.Writer writer;
+        private final OutputStream out;
+        private byte[] pending = new byte[512];
+        private int pendingLen;
+        private ScheduledFuture<?> timer;
+        private IOException error;
+        private boolean closed;
+
+        BatchUplink(Records.Writer writer, OutputStream out) {
+            this.writer = writer;
+            this.out = out;
+        }
+
+        void addRaw(byte[] payload, int off, int len) throws IOException {
+            synchronized (this) {
+                if (error != null) {
+                    throw error;
+                }
+                if (closed) {
+                    throw new IOException("ktubeel: batch stream closed");
+                }
+                int entrySize = 5 + len;
+                if (1 + entrySize > Ktubeel.BATCH_MAX_PLAIN) {
+                    flushLocked();
+                    writer.writeRecord(Ktubeel.RECORD_RAW_PACKET, payload, off, len);
+                    out.flush();
+                    return;
+                }
+                if (pendingLen > 0 && 1 + pendingLen + entrySize > Ktubeel.BATCH_MAX_PLAIN) {
+                    flushLocked();
+                }
+                ensureCapacity(pendingLen + entrySize);
+                pending[pendingLen++] = Ktubeel.RECORD_RAW_PACKET;
+                pending[pendingLen++] = (byte) (len >>> 24);
+                pending[pendingLen++] = (byte) (len >>> 16);
+                pending[pendingLen++] = (byte) (len >>> 8);
+                pending[pendingLen++] = (byte) len;
+                System.arraycopy(payload, off, pending, pendingLen, len);
+                pendingLen += len;
+                if (1 + pendingLen >= Ktubeel.BATCH_MAX_PLAIN) {
+                    flushLocked();
+                    return;
+                }
+                if (timer == null) {
+                    timer = BATCH_SCHEDULER.schedule(this::onTimer,
+                            Ktubeel.BATCH_DELAY_MS, TimeUnit.MILLISECONDS);
+                }
+            }
+        }
+
+        private void onTimer() {
+            synchronized (this) {
+                timer = null;
+                if (error != null || closed) {
+                    return;
+                }
+                try {
+                    flushLocked();
+                } catch (IOException e) {
+                    error = e;
+                }
+            }
+        }
+
+        void flush() throws IOException {
+            synchronized (this) {
+                if (error != null) {
+                    throw error;
+                }
+                flushLocked();
+                out.flush();
+            }
+        }
+
+        void cancel() {
+            synchronized (this) {
+                closed = true;
+                if (timer != null) {
+                    timer.cancel(false);
+                    timer = null;
+                }
+            }
+        }
+
+        private void flushLocked() throws IOException {
+            if (timer != null) {
+                timer.cancel(false);
+                timer = null;
+            }
+            if (pendingLen == 0) {
+                return;
+            }
+            byte[] plain = new byte[1 + pendingLen];
+            plain[0] = Ktubeel.RECORD_BATCH;
+            System.arraycopy(pending, 0, plain, 1, pendingLen);
+            pendingLen = 0;
+            writer.writeRecord(plain);
+            out.flush();
+        }
+
+        private void ensureCapacity(int needed) {
+            if (pending.length >= needed) {
+                return;
+            }
+            int size = pending.length;
+            while (size < needed) {
+                size *= 2;
+            }
+            pending = Arrays.copyOf(pending, size);
         }
     }
 

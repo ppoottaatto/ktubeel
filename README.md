@@ -7,6 +7,7 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 
 - **服务端零改动**：不需要安装任何插件或模组，`ktubeeld` 只通过本地 TCP 连接原版 Minecraft 服务端；
 - **自动识别**：模组对每条连接都会自动探测对端是否支持 Ktubeel，支持则启用优化，不支持则退回原始字节透传，兼容旧网关与普通服务器；
+- **小包合并**：短时间内的多个小数据包会合并进一条 `RecordBatch` 记录再压缩（由握手能力位协商，旧版模组/网关自动退回逐包记录），明显降低小包场景的记录头、压缩块与 KCP 分段开销；
 - **两种传输都支持**：UDP（KCP + AES-GCM + P2P 打洞，隧道层沿自我的另一个项目 [Tuberl](https://github.com/ppoottaatto/tuberl)）与 TCP（`-port-tcp` 监听，Ktubeel 或原始字节转发）；
 - **掉线等待重连**：网络闪断时客户端不会退出游戏，网关保留服务端连接与会话状态，在恢复窗口内重连成功后继续原字节流，玩家留在服务器里；
 - **不改动游戏**：只改变传输编码，不解析 play 阶段数据包，与插件、模组、游戏版本无关。
@@ -75,8 +76,8 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 
 把对应版本的模组 jar 放进该游戏实例的 `mods/` 目录，不需要 Fabric API：
 
-- `ktubeel-1.0.0+mc26.3fabric.jar`：Minecraft 26.3 / Java 25 / Fabric Loader ≥ 0.20.1；
-- `ktubeel-1.0.0+mc1.21.11fabric.jar`：Minecraft 1.21.11 / Java 21 / Fabric Loader ≥ 0.16.14。
+- `ktubeel-1.1.0+mc26.3fabric.jar`：Minecraft 26.3 / Java 25 / Fabric Loader ≥ 0.20.1；
+- `ktubeel-1.1.0+mc1.21.11fabric.jar`：Minecraft 1.21.11 / Java 21 / Fabric Loader ≥ 0.16.14。
 
 在游戏内「多人游戏 → 直接连接」填上表中的任意一种地址即可。也可以把服务器写进 jar 内的 `ktubeel.txt`（一行一个，`名称:地址`，规则见文件内注释）：
 
@@ -92,7 +93,7 @@ IPv6 直连:tcp:my-secret
 以 `-v` 运行 `ktubeeld`，会话结束后日志会出现类似：
 
 ```
-stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98 ref_bytes=164160 raw_packets=336 manifest=0 resumes=0 saved_payload=92.9% saved_wire=11.6%
+stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98 ref_bytes=164160 raw_packets=336 manifest=0 resumes=0 saved_payload=92.9% saved_wire=11.6% batch=true
 ```
 
 - `raw_in`：服务器下发、**解压后**的数据包负载总字节。原版服务端对 ≥ 256 B 的包本来就会逐包 zlib 压缩，所以它比原版真实线缆流量大得多；
@@ -101,6 +102,7 @@ stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98
 - `refs` / `ref_bytes`：被替换为 16 字节引用的包数及对应的解压负载字节数；
 - `manifest`：客户端握手时带来的磁盘缓存哈希数量（回访玩家 > 0）；
 - `resumes`：该会话在掉线后成功恢复的次数；
+- `batch`：该会话是否协商启用了小包批量合并（`RecordBatch`）；
 - `saved_payload = 1 - tunnel_out / raw_in`：相对解压负载的压缩率，包含原版本来就有的 zlib，**不代表**相对原版的带宽节省；
 - `saved_wire = 1 - tunnel_out / backend_wire`：相对原版直连线缆流量的节省上限。首次进服通常只有百分之十几到三四十；带热缓存的回访由于命中跨连接引用，可以接近 90%。实际隧道还包含 KCP/UDP/IP 开销，因此真实端到端节省会略低于该值。
 
@@ -159,6 +161,7 @@ Ktubeel（IPv4 P2P）  已连接 8m39s
 4. **安全回退**：登录阶段不缓存不引用；后端发出 `Encryption Request`（在线模式）时，等客户端回应后双方切回原始字节透传，不破坏连接；
 5. **TCP 与 UDP 均可用**：UDP/KCP 隧道与 `-port-tcp` 的 TCP 连接共用同一套 Ktubeel 协议；
 6. **会话恢复**：物理链路中断时保留两端连接与压缩/缓存状态，重连后按已解码偏移续传字节流（见上文）。
+7. **小包批量合并**：握手协商后，同方向的多个小包合并为一条 `RecordBatch` 记录共享记录头与 DEFLATE 流（4 ms / 16 KiB 窗口，大包立即发送），减少记录层开销与下层的分段/数据报数量。
 
 **没做**（与服务端同进程的 Keel 相比的边界）：
 
@@ -175,6 +178,7 @@ Ktubeel（IPv4 P2P）  已连接 8m39s
 - **模组兼容**：不替换 Minecraft 网络栈，与 Sodium、ReplayMod、Fabric API 等模组共存；
 - **网关构建**：`ktubeeld` 必须用 **Go 1.27+** 编译。Go 1.25/1.26 的 `compress/flate` 在预置字典 + stored 块输出时有已知 bug（详见 [docs/KTUBEEL.md](docs/KTUBEEL.md)），`tunnel/go.mod` 已声明 `go 1.27`，旧工具链下网关会退化为不带字典的 DEFLATE 并打印 warning；
 - **单人游戏**：原版单人世界不经过桥接；`localhost` 等普通地址只在多人连接时桥接；
+- **版本互操作与发布**：release 同时保留 `v1.0.0`（未含流量面板与小包合并的上一版）和 `v1.1.0`（当前版本）。1.1.0 模组与 1.0.0 网关（或反之）仍可正常使用压缩、引用、缓存与断线重连，只是不会启用 `RecordBatch`（由握手能力位自动协商）；对端是更高版本时旧版模组也不会发送批量记录。
 - **Tuberl 兼容**：隧道握手、加密与 PSK 派生沿用 Tuberl 1.1.0；旧版 `tuberld` 服务端可以被本模组自动识别并退回纯字节透传（不压缩也能正常进入），`ktubeeld` 同样兼容旧版 Tuberl 客户端与直接连接 TCP 监听的原版客户端。
 
 ## 目录

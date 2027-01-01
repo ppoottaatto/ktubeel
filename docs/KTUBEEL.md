@@ -24,7 +24,7 @@ Ktubeel 在 Tuberl 的加密 KCP 隧道**之上**再加一层「通道内协议�
 ```
 "KTUB"                                    4 字节
 version  u16 big-endian                   2 字节（当前为 1）
-flags    u32 big-endian                   4 字节（保留，0）
+flags    u32 big-endian                   4 字节（能力位，见下）
 count    u32 big-endian                   4 字节（≤ 2048）
 hashes   count × 16 字节                  SHA-256(payload) 的前 16 字节
 ```
@@ -42,6 +42,7 @@ status   u8                               1 字节
 
   status：`0` 接受；`1` 版本不符（此 version 字段为网关支持的版本）；`2` manifest 过大；`3` 后端不可达。
 - **会话恢复协商（flag bit 0）**：客户端在 hello 的 flags 里置 `1` 表示支持恢复；网关若支持，在 ack 的 flags 里同样置 `1`，并在 11 字节 ack 之后紧接 16 字节随机会话 token；否则 flags 为 `0` 且没有 token，双方退回不支持恢复的普通会话。旧客户端（flags=0）与旧网关（ack flags=0）都保持原有行为。
+- **批量记录协商（flag bit 1）**：客户端在 hello 的 flags 里置 `2` 表示支持 `RecordBatch`；网关若支持，在 ack 的 flags 里同样置 `2`。只有 ack 置位时双方才发送/接受批量记录；旧客户端（不置 `2`）与旧网关（回 flags 不含 `2`）仍逐包记录，行为不变。bit 0 与 bit 1 相互独立。
 - `hashes` 是客户端对同内容 payload 的缓存声明（来自本地 `ktubeel-cache/` 目录，最多 2048
   个，最近使用的优先）。网关只会在**登录阶段结束后**用这些哈希发引用，绝不会用于登录包。
 - 客户端在收到 Ack 且 `status == 0`、`version == 1` 之后才开始原版 Minecraft 协议交互。
@@ -94,7 +95,18 @@ data      compLen 字节        原始 DEFLATE（nowrap）压缩数据
 | `0x02` | `RecordRef` | 16 字节内容哈希（仅网关 → 客户端） |
 | `0x03` | `RecordRawSwitch` | 空（客户端 → 网关，见第 4 节） |
 | `0x04` | `RecordBye` | 空（任一方 → 对方；干净关闭会话，不触发恢复等待） |
+| `0x05` | `RecordBatch` | 若干入口：`[type u8][bodyLen u32 BE][body]…`（仅在协商了 flag bit 1 后出现） |
 
+- `RecordBatch`（0x05）：明文为 `0x05` 后跟 1 个或多个入口，每个入口 = `subType u8`（只允许
+  `0x01` 原始包或 `0x02` 引用，不允许嵌套批） + `bodyLen u32 big-endian` + `body`。
+  接收方按顺序把每个入口当作独立记录处理：原始包照常分帧写入游戏/后端并参与登录态观察，
+  引用照常解析、计入统计与缓存。顺序、语义与逐包记录完全一致，只是多条小记录共享一个
+  记录头与一次 DEFLATE 流（字典历史也按整条 batch 明文滚动）。网关在以下边界前先刷出
+  待发 batch，再写普通记录：发送 `RecordRawSwitch`、`RecordBye`、Encryption Request，
+  以及会话关闭/切换原始透传；批内不会出现 `RecordRawSwitch` / `RecordBye`。
+- 批量策略（双方实现一致）：单个入口超过 16384 字节时立即按原记录类型单独发送；否则小包
+  在 16384 字节明文上限内累积，达到上限立即发出，或由 4 ms 定时器刷出；会话空闲时不会留下
+  未发的 batch（定时器保证最多延迟 4 ms）。
 - 客户端不得发送 `RecordRef`；网关收到即以协议错误断开。
 - 记录层不提供完整性校验（DEFLATE 本身没有 CRC）；UDP/KCP 通道的完整性由下层每个数据报的
   AES-GCM 保证；TCP 通道与原版直连一样依赖 TCP 校验和，不额外加密。
@@ -209,7 +221,7 @@ play 阶段的数据包内容完全不解析，因此与游戏版本、插件、
 ## 8. 互操作测试
 
 - `tunnel/internal/ktubeel/*_test.go`：分帧、记录层字典压缩、ring、网关会话（含引用、
-  Set Compression、加密切换、旧客户端透传、坏 Hello 拒绝）。
+  Set Compression、加密切换、旧客户端透传、坏 Hello 拒绝、批量记录协商与编解码）。
 - `transport/src/test/java/ktubeel/stream/*`：Java 侧同样的协议单测与会话级测试。
 - CI `interop` 任务：真实的 `ktubeeld` + 脚本化假服务端 `ktubeel-mockmc` + Java 桥
   `BridgeMain --ktubeel` + `KtubeelClientTest`：

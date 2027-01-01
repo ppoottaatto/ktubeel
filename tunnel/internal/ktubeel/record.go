@@ -23,6 +23,9 @@ const (
 	// RecordBye marks a clean end of a resumable session so the peer closes
 	// instead of waiting for a reconnect.
 	RecordBye byte = 0x04
+	// RecordBatch carries several raw packet / reference entries in one
+	// compressed record (only after FlagBatch was negotiated).
+	RecordBatch byte = 0x05
 )
 
 const (

@@ -42,6 +42,18 @@ public final class Ktubeel {
     /** Hello flag: the client asks for a resumable session and understands a token ack. */
     public static final int FLAG_RESUME = 1;
 
+    /**
+     * Hello/ack capability flag for batched records. Negotiated independently
+     * of {@link #FLAG_RESUME}; peers that do not set it keep exchanging one
+     * record per packet.
+     */
+    public static final int FLAG_BATCH = 2;
+
+    /** Bound of one RecordBatch plaintext; small packets are packed until this or the delay. */
+    public static final int BATCH_MAX_PLAIN = 16 << 10;
+    /** Delay before a partially filled batch is sent. */
+    public static final long BATCH_DELAY_MS = 4L;
+
     /** Resume preface magic bytes (client request / gateway ack). */
     public static final byte[] MAGIC_RESUME_REQ = {'K', 'T', 'U', 'R'};
     public static final byte[] MAGIC_RESUME_ACK = {'K', 'T', 'R', 'A'};
@@ -72,6 +84,8 @@ public final class Ktubeel {
     public static final byte RECORD_REF = 0x02;
     public static final byte RECORD_RAW_SWITCH = 0x03;
     public static final byte RECORD_BYE = 0x04;
+    /** Carries several raw packet / reference entries in one compressed record. */
+    public static final byte RECORD_BATCH = 0x05;
 
     /** Shared DEFLATE dictionary size. */
     public static final int HISTORY_SIZE = 32768;

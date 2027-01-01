@@ -150,7 +150,12 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 			stream.Close()
 			return
 		}
-		if err := writeAckExt(stream, ProtocolVersion, FlagResume, AckOK, &token); err != nil {
+		batch := flags&FlagBatch != 0
+		ackFlags := FlagResume
+		if batch {
+			ackFlags |= FlagBatch
+		}
+		if err := writeAckExt(stream, ProtocolVersion, ackFlags, AckOK, &token); err != nil {
 			backend.Close()
 			stream.Close()
 			return
@@ -172,6 +177,7 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 			link:          link,
 			reader:        link,
 			writer:        link,
+			batch:         batch,
 		}
 		s.serve()
 		return
@@ -184,7 +190,12 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 		stream.Close()
 		return
 	}
-	if err := writeAckExt(stream, ProtocolVersion, 0, AckOK, nil); err != nil {
+	batch := flags&FlagBatch != 0
+	ackFlags := uint32(0)
+	if batch {
+		ackFlags = FlagBatch
+	}
+	if err := writeAckExt(stream, ProtocolVersion, ackFlags, AckOK, nil); err != nil {
 		backend.Close()
 		stream.Close()
 		return
@@ -199,6 +210,7 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 		manifestCount: len(manifest),
 		reader:        stream,
 		writer:        stream,
+		batch:         batch,
 	}
 	s.serve()
 }
@@ -254,6 +266,7 @@ type serverSession struct {
 	framing       *FramingState
 	stats         Stats
 	backendWire   atomic.Int64
+	batch         bool
 }
 
 func readWithTimeout(r io.Reader, n int, timeout time.Duration) ([]byte, error) {
@@ -346,11 +359,15 @@ func (s *serverSession) closeLinkOrStream() {
 
 func (s *serverSession) serve() {
 	writer := NewRecordWriter(s.writer)
+	var bw *batchWriter
+	if s.batch {
+		bw = newBatchWriter(writer)
+	}
 	reader := NewRecordReader(s.reader)
 
 	downCh := make(chan error, 1)
 	upCh := make(chan error, 1)
-	go func() { downCh <- s.downlink(writer) }()
+	go func() { downCh <- s.downlink(writer, bw) }()
 	go func() { upCh <- s.uplink(reader) }()
 
 	var first error
@@ -451,8 +468,26 @@ func (w *wireReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *serverSession) downlink(writer *RecordWriter) error {
+func (s *serverSession) downlink(writer *RecordWriter, bw *batchWriter) error {
 	backend := &wireReader{r: s.backend, n: &s.backendWire}
+	writeRaw := func(payload []byte) error {
+		if bw != nil {
+			return bw.addRaw(payload)
+		}
+		return writer.WriteRecord(BuildRawPacket(payload))
+	}
+	writeRef := func(h Hash) error {
+		if bw != nil {
+			return bw.addRef(h)
+		}
+		return writer.WriteRecord(BuildRef(h))
+	}
+	flush := func() error {
+		if bw != nil {
+			return bw.Flush()
+		}
+		return nil
+	}
 	for {
 		mode := s.framing.Mode()
 		payload, err := ReadFrame(backend, mode)
@@ -460,6 +495,9 @@ func (s *serverSession) downlink(writer *RecordWriter) error {
 			if s.link != nil {
 				// Tell the client this is a normal disconnect, not something to
 				// wait for a reconnect on.
+				if flushErr := flush(); flushErr != nil {
+					return flushErr
+				}
 				if byeErr := writer.WriteRecord([]byte{RecordBye}); byeErr == nil {
 					return errBackendBye
 				}
@@ -479,13 +517,13 @@ func (s *serverSession) downlink(writer *RecordWriter) error {
 			h = HashPayload(payload)
 		}
 		if qualifying && s.isKnown(h) {
-			if err := writer.WriteRecord(BuildRef(h)); err != nil {
+			if err := writeRef(h); err != nil {
 				return err
 			}
 			s.stats.Refs++
 			s.stats.RefBytes += int64(len(payload))
 		} else {
-			if err := writer.WriteRecord(BuildRawPacket(payload)); err != nil {
+			if err := writeRaw(payload); err != nil {
 				return err
 			}
 			s.stats.RawPackets++
@@ -496,9 +534,22 @@ func (s *serverSession) downlink(writer *RecordWriter) error {
 		s.stats.TunnelOut = writer.BytesWritten
 
 		if encryptionRequest {
+			if err := flush(); err != nil {
+				return err
+			}
 			return errEncryptionRequest
 		}
 	}
+}
+
+func (s *serverSession) handleServerboundRaw(payload []byte) error {
+	s.framing.ObserveServerbound(payload)
+	if err := WriteFrame(s.backend, s.framing.Mode(), payload); err != nil {
+		return err
+	}
+	s.stats.ClientRaw += int64(len(payload))
+	s.stats.RawPacketsOK++
+	return nil
 }
 
 func (s *serverSession) uplink(reader *RecordReader) error {
@@ -512,12 +563,25 @@ func (s *serverSession) uplink(reader *RecordReader) error {
 		}
 		switch plain[0] {
 		case RecordRawPacket:
-			s.framing.ObserveServerbound(plain[1:])
-			if err := WriteFrame(s.backend, s.framing.Mode(), plain[1:]); err != nil {
+			if err := s.handleServerboundRaw(plain[1:]); err != nil {
 				return err
 			}
-			s.stats.ClientRaw += int64(len(plain) - 1)
-			s.stats.RawPacketsOK++
+		case RecordBatch:
+			if !s.batch {
+				return errors.New("ktubeel: unexpected batch record")
+			}
+			if err := DecodeBatch(plain, func(typ byte, body []byte) error {
+				switch typ {
+				case RecordRawPacket:
+					return s.handleServerboundRaw(body)
+				case RecordRef:
+					return errors.New("ktubeel: client sent a reference record")
+				default:
+					return fmt.Errorf("ktubeel: invalid batch entry type %d", typ)
+				}
+			}); err != nil {
+				return err
+			}
 		case RecordRef:
 			return errors.New("ktubeel: client sent a reference record")
 		case RecordRawSwitch:
@@ -551,9 +615,9 @@ func (s *serverSession) logStats() {
 	if s.link != nil {
 		resumes = s.link.Resumptions()
 	}
-	s.logf("stats raw_in=%d client_raw=%d backend_wire=%d tunnel_out=%d refs=%d ref_bytes=%d raw_packets=%d manifest=%d resumes=%d saved_payload=%.1f%% saved_wire=%.1f%%",
+	s.logf("stats raw_in=%d client_raw=%d backend_wire=%d tunnel_out=%d refs=%d ref_bytes=%d raw_packets=%d manifest=%d resumes=%d saved_payload=%.1f%% saved_wire=%.1f%% batch=%t",
 		s.stats.BackendRaw, s.stats.ClientRaw, backendWire, s.stats.TunnelOut, s.stats.Refs, s.stats.RefBytes,
-		s.stats.RawPackets, s.manifestCount, resumes, savedPayload, savedWire)
+		s.stats.RawPackets, s.manifestCount, resumes, savedPayload, savedWire, s.batch)
 }
 
 // linkStream adapts a ResumableLink to io.ReadWriteCloser for pipeBoth.
