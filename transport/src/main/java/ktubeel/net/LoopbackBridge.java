@@ -184,10 +184,9 @@ public final class LoopbackBridge implements Closeable {
         return client != null ? client.pathLabel() : "TCP";
     }
 
-    /** Label of the path in use, never null or blank. */
+    /** Transport protocol shown by the overlay: UDP (KCP tunnel) or TCP. */
     private String linkLabel() {
-        String label = pathLabel();
-        return label == null || label.isBlank() ? "Ktubeel" : label;
+        return client != null ? "UDP" : "TCP";
     }
 
     /** True when this bridge auto-detects and can use the Ktubeel protocol. */

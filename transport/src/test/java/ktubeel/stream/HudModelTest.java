@@ -66,7 +66,7 @@ class HudModelTest {
     @Test
     void detailedAndCompactModesReportSavings() {
         HudModel model = new HudModel();
-        SessionStats stats = SessionStats.open("IPv4 P2P");
+        SessionStats stats = SessionStats.open("UDP");
         long t0 = stats.openedAt();
         assertEquals(HudModel.Mode.OFF, model.mode());
         model.cycleMode();

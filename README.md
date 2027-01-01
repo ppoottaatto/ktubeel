@@ -131,7 +131,7 @@ stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98
 详细模式示例：
 
 ```
-Ktubeel（IPv4 P2P）  已连接 8m39s
+Ktubeel（UDP）  已连接 8m39s
 数据流        原版预估    当前实测    节省率
 下载速率      298 KiB/s   8.26 KiB/s  97.2%
 上传速率      62 B/s      36 B/s      41.0%
