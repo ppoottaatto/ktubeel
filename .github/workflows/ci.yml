@@ -214,7 +214,7 @@ jobs:
       - name: ktubeel resume interop
         run: |
           set -eu
-          /tmp/ktubeel-mockmc -listen 127.0.0.1:26010 -pause-after 2 -pause-ms 5000 > /tmp/mockmc-resume.log 2>&1 &
+          /tmp/ktubeel-mockmc -listen 127.0.0.1:26010 -pause-after 2 -pause-ms 6000 > /tmp/mockmc-resume.log 2>&1 &
           /tmp/ktubeeld -v -port 26010 -port-tcp 26011 -psk ci-test -stun off -rendezvous off -idle 10s > /tmp/ktubeeld-resume.log 2>&1 &
           python3 tools/tcp-drop-proxy.py 26012 26011 26013 > /tmp/ktproxy.log 2>&1 &
           sleep 2
@@ -228,7 +228,14 @@ jobs:
           test -n "$PORT"
           java -cp "$JAR" ktubeel.tools.KtubeelClientTest 127.0.0.1 "$PORT" > /tmp/ktc-resume.log 2>&1 &
           CLIENT=$!
-          sleep 2
+          # Wait until the mock server reached its pause: the login frames
+          # have been delivered and the rest will follow after the drop.
+          for i in $(seq 1 50); do
+            if grep -q "pausing after frame" /tmp/mockmc-resume.log 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          grep -q "pausing after frame" /tmp/mockmc-resume.log
+          sleep 0.5
           python3 - <<'PY'
           import socket
           s = socket.create_connection(("127.0.0.1", 26013), timeout=5)
@@ -236,10 +243,17 @@ jobs:
           assert s.recv(16).strip() == b"ok"
           s.close()
           PY
+          set +e
           wait "$CLIENT"
-          cat /tmp/ktc-resume.log
+          RC=$?
+          set -e
+          echo "client exit code: $RC"
+          cat /tmp/ktc-resume.log || true
+          cat /tmp/ktbridge-resume.log || true
+          cat /tmp/ktubeeld-resume.log || true
+          cat /tmp/mockmc-resume.log || true
+          test "$RC" = 0
           grep -q "ok=true" /tmp/ktc-resume.log
-          cat /tmp/ktbridge-resume.log
           grep -q "connection restored" /tmp/ktbridge-resume.log
           sleep 2
           cat /tmp/ktubeeld-resume.log

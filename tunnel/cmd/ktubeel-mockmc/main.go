@@ -83,6 +83,7 @@ func serve(conn net.Conn, bigSize, repeats, pauseAfter, pauseMs int, logger *log
 	frames := 0
 	pause := func() {
 		if pauseAfter > 0 && frames == pauseAfter && pauseMs > 0 {
+			logger.Printf("pausing after frame %d for %dms", frames, pauseMs)
 			time.Sleep(time.Duration(pauseMs) * time.Millisecond)
 		}
 	}
