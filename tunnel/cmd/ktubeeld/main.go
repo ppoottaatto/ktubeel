@@ -19,8 +19,9 @@ import (
 	"github.com/ppoottaatto/ktubeel/tunnel/internal/tunnel"
 )
 
-// Version of the forwarder; bumped together with the mod release.
-const Version = "1.1.0"
+// Version of the forwarder. Ktubeel keeps the release line at 1.0.0
+// (mod and forwarder alike) unless explicitly requested otherwise.
+const Version = "1.0.0"
 
 func main() {
 	var (

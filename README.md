@@ -62,8 +62,8 @@ ktubeeld.exe -port 25565 -psk "换成随机串"
 
 ### 2. 客户端：安装模组
 
-把 `ktubeel-1.1.0+mc26.3fabric.jar`（MC 26.3 / Java 25，Fabric Loader ≥ 0.20.1）或
-`ktubeel-1.1.0+mc1.21.11fabric.jar`（MC 1.21.11 / Java 21，Loader ≥ 0.16.14）放进 `mods/`，
+把 `ktubeel-1.0.0+mc26.3fabric.jar`（MC 26.3 / Java 25，Fabric Loader ≥ 0.20.1）或
+`ktubeel-1.0.0+mc1.21.11fabric.jar`（MC 1.21.11 / Java 21，Loader ≥ 0.16.14）放进 `mods/`，
 **不需要 Fabric API**。
 
 服务器列表来自 jar 内的 `ktubeel.txt`（一行一个，规则与 Tuberl 相同：`名称:地址`；
@@ -142,11 +142,17 @@ stats raw_in=98629 client_raw=301 tunnel_out=918 refs=2 ref_bytes=65536 raw_pack
   - Ktubeel：`ktubeel-mockmc`（脚本化假服务端）+ `ktubeeld -v` + `BridgeMain --ktubeel --cache`
     + `KtubeelClientTest`，第一遍要求网关日志 `refs=2`，复用磁盘缓存的第二遍要求 `refs=4`。
 
-也可以用 `node tools/push.mjs` 推送代码到 GitHub、`node tools/release.mjs` 按 tag 发 release
-（见脚本头部注释）。
+也可以用 `node tools/push.mjs` 推送代码到 GitHub、`node tools/release.mjs` 发布 release：
+
+- **版本号固定 `1.0.0`**（模组、transport、`ktubeeld` 一致；除非特别要求改版本，不改号）；
+- **仓库始终只保留一个 release**：每次发布脚本先删除全部旧 release 与 tag，再以 `v1.0.0` 重新
+  创建全新 release，并上传 `dist/` 里的 6 个产物（`ktubeel-1.0.0+mc*.jar` 与四个 `ktubeeld-*`）；
+- **release 介绍固定取自 [docs/RELEASE.md](docs/RELEASE.md)**，每次都按「全新发布」写一份面向新访客
+  的完整项目介绍（功能、下载物、用法、实测数据），不写版本间的增量 changelog。
 
 ## 文档
 
+- [docs/RELEASE.md](docs/RELEASE.md)：当前 release 的完整介绍（每次发布按全新发布重写）；
 - [docs/KTUBEEL.md](docs/KTUBEEL.md)：Ktubeel 流协议 v1 的完整格式与两端一致性规则；
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：隧道（KCP、加密、信令、线程模型）；
 - [docs/NAT-TRAVERSAL.md](docs/NAT-TRAVERSAL.md)：打洞原理与自检 `ktubeel-check`；

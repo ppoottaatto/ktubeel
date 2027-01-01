@@ -1,9 +1,19 @@
-// Creates a GitHub release and uploads the build outputs as assets.
+// Publishes the one and only Ktubeel release.
 //
-//   GH_TOKEN=... node tools/release.mjs --tag v1.0.0 --notes docs/RELEASE-v1.0.0.md
+// Release policy:
+//  - the version stays at 1.0.0 (mod, transport and ktubeeld alike) unless the
+//    user explicitly asks for another version, so the tag defaults to v1.0.0;
+//  - the repository keeps exactly ONE release: every run deletes all existing
+//    releases and tags and publishes a brand-new release from scratch (new id,
+//    new publish date);
+//  - the release description lives in docs/RELEASE.md and must be written as a
+//    complete introduction for someone who has never seen the project ("brand
+//    new release"), never as a changelog against the previous build.
+//
+//   GH_TOKEN=... node tools/release.mjs [--notes docs/RELEASE.md] [--tag v1.0.0]
 
 import { readFileSync, statSync, existsSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { join } from 'node:path';
 
 const token = process.env.GH_TOKEN;
 if (!token) {
@@ -21,15 +31,23 @@ const owner = 'ppoottaatto';
 const repo = 'ktubeel';
 const tag = arg('--tag', 'v1.0.0');
 const version = tag.replace(/^v/, '');
-const notesPath = arg('--notes', 'docs/RELEASE-v1.0.0.md');
-const replace = args.includes('--replace');
+const notesPath = arg('--notes', 'docs/RELEASE.md');
 const root = join(import.meta.dirname, '..');
-// The mod jar carries the Minecraft version too, e.g. 1.0.1+mc26.3.
+
+// The mod jars carry the Minecraft version too, e.g. 1.0.0+mc26.3fabric.
 const props = readFileSync(join(root, 'gradle.properties'), 'utf8');
 const prop = (name) => new RegExp('^' + name + '=(.+)$', 'm').exec(props)[1].trim();
 const modVersion = prop('mod_version');
 const modVersion12111 = prop('mod_version_12111');
-const notes = readFileSync(join(root, notesPath), 'utf8');
+if (!modVersion.startsWith(version + '+') || !modVersion12111.startsWith(version + '+')) {
+  console.error(`gradle.properties (${modVersion}, ${modVersion12111}) does not match release tag ${tag}`);
+  process.exit(2);
+}
+const notes = readFileSync(join(root, notesPath), 'utf8').trim();
+if (!notes) {
+  console.error(`${notesPath} is empty: the release description must be a complete fresh introduction`);
+  process.exit(2);
+}
 
 const headers = {
   Authorization: `token ${token}`,
@@ -46,26 +64,44 @@ async function api(url, options = {}) {
   return text ? JSON.parse(text) : null;
 }
 
-// Reuse an existing release for the tag, otherwise create it.
-let release = null;
-try {
-  release = await api(`https://api.github.com/repos/${owner}/${repo}/releases/tags/${tag}`);
-  console.log(`release ${tag} already exists (id ${release.id})`);
-} catch (e) {
-  if (!String(e.message).includes('404')) throw e;
-  release = await api(`https://api.github.com/repos/${owner}/${repo}/releases`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      tag_name: tag,
-      name: `ktubeel ${tag}`,
-      body: notes,
-      draft: false,
-      prerelease: false,
-    }),
-  });
-  console.log(`created release ${tag} (id ${release.id})`);
+async function listAll(path) {
+  const out = [];
+  for (let page = 1; ; page++) {
+    const batch = await api(`https://api.github.com${path}?per_page=100&page=${page}`);
+    out.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return out;
 }
+
+// Single-release invariant: wipe every release and tag before publishing.
+const oldReleases = await listAll(`/repos/${owner}/${repo}/releases`);
+for (const release of oldReleases) {
+  await api(`https://api.github.com/repos/${owner}/${repo}/releases/${release.id}`, { method: 'DELETE' });
+  console.log(`removed release ${release.tag_name} (id ${release.id})`);
+}
+const oldTags = await listAll(`/repos/${owner}/${repo}/tags`);
+for (const tagRef of oldTags) {
+  await api(
+    `https://api.github.com/repos/${owner}/${repo}/git/refs/tags/${encodeURIComponent(tagRef.name)}`,
+    { method: 'DELETE' },
+  );
+  console.log(`removed tag ${tagRef.name}`);
+}
+
+// Always a brand-new release, carrying the complete fresh introduction.
+const release = await api(`https://api.github.com/repos/${owner}/${repo}/releases`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    tag_name: tag,
+    name: `ktubeel ${tag}`,
+    body: notes,
+    draft: false,
+    prerelease: false,
+  }),
+});
+console.log(`created release ${tag} (id ${release.id})`);
 
 // The release carries only the forwarder and the mod.
 const assets = [
@@ -77,36 +113,10 @@ const assets = [
   'ktubeeld-linux-arm64',
 ];
 
-let currentAssets = await api(
-  `https://api.github.com/repos/${owner}/${repo}/releases/${release.id}/assets`,
-);
-
-if (replace) {
-  // Refresh the description and drop everything that is no longer shipped.
-  await api(`https://api.github.com/repos/${owner}/${repo}/releases/${release.id}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ body: notes }),
-  });
-  for (const asset of currentAssets) {
-    await api(`https://api.github.com/repos/${owner}/${repo}/releases/assets/${asset.id}`, {
-      method: 'DELETE',
-    });
-    console.log(`  removed ${asset.name}`);
-  }
-  currentAssets = [];
-}
-
-const existing = new Set(currentAssets.map((a) => a.name));
-
 for (const name of assets) {
   const path = join(root, 'dist', name);
   if (!existsSync(path)) {
-    console.warn(`  skip ${name} (not built)`);
-    continue;
-  }
-  if (existing.has(name)) {
-    console.log(`  ${name} already uploaded`);
+    console.warn(`  skip ${name} (not built) -> ${path}`);
     continue;
   }
   const data = readFileSync(path);
