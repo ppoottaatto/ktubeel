@@ -56,6 +56,10 @@ def handle(client):
     except OSError:
         client.close()
         return
+    # create_connection leaves the connect timeout on the socket; forwarding
+    # sockets must block normally so idle pauses do not look like a drop.
+    upstream.settimeout(None)
+    client.settimeout(None)
     pair = (client, upstream)
     with lock:
         active.append(pair)
