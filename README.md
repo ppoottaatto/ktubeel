@@ -2,6 +2,9 @@
 
 Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具：服务端只需在原版 / 插件服旁边运行一个独立的 Go 网关 `ktubeeld`，玩家客户端安装一个 Fabric 模组，就能在 UDP 隧道或 TCP 连接上获得类似 [Keel](https://github.com/chaoji233/Keel) 的传输层优化——**跨包字典压缩、重复包引用、本地磁盘缓存**。
 
+> **重要前提：Minecraft 服务端必须关闭正版验证（`server.properties` 里 `online-mode=false`）。**
+> 开启正版验证时，登录阶段双方会协商出端到端加密，网关只能看到密文，Ktubeel 会自动回退为原始字节透传——此时仍能正常进服，但**没有任何压缩、引用或缓存优化**。原因与处理方式见下文「兼容性与注意事项」。
+
 - **服务端零改动**：不需要安装任何插件或模组，`ktubeeld` 只通过本地 TCP 连接原版 Minecraft 服务端；
 - **自动识别**：模组对每条连接都会自动探测对端是否支持 Ktubeel，支持则启用优化，不支持则退回原始字节透传，兼容旧网关与普通服务器；
 - **两种传输都支持**：UDP（KCP + AES-GCM + P2P 打洞，隧道层沿自我的另一个项目 [Tuberl](https://github.com/ppoottaatto/tuberl)）与 TCP（`-port-tcp` 监听，Ktubeel 或原始字节转发）；
