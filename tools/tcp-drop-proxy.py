@@ -6,10 +6,13 @@ Usage: tcp-drop-proxy.py <listen-port> <target-port> <control-port>
 Every connection accepted on listen-port is forwarded to 127.0.0.1:target-port.
 Sending "drop\n" to the control port closes all active forwarded pairs, which
 simulates a network interruption; later connections are accepted normally.
+Sending "drop <milliseconds>\n" additionally refuses every new connection for
+that many milliseconds, so a reconnect attempt fails until the outage ends.
 """
 import socket
 import sys
 import threading
+import time
 
 listen_port = int(sys.argv[1])
 target_port = int(sys.argv[2])
@@ -17,6 +20,7 @@ control_port = int(sys.argv[3])
 
 lock = threading.Lock()
 active = []
+down_until = 0.0
 
 
 def close_pair(pair):
@@ -51,6 +55,12 @@ def pipe(src, dst, pair):
 
 
 def handle(client):
+    global down_until
+    with lock:
+        down = time.time() < down_until
+    if down:
+        client.close()
+        return
     try:
         upstream = socket.create_connection(("127.0.0.1", target_port), timeout=5)
     except OSError:
@@ -68,12 +78,17 @@ def handle(client):
 
 
 def control_loop(server):
+    global down_until
     while True:
         conn, _ = server.accept()
         try:
             cmd = conn.recv(32).strip()
-            if cmd == b"drop":
+            parts = cmd.split()
+            if parts and parts[0] == b"drop":
+                ms = int(parts[1]) if len(parts) > 1 else 0
                 with lock:
+                    if ms > 0:
+                        down_until = time.time() + ms / 1000.0
                     pairs = list(active)
                     active.clear()
                 for pair in pairs:

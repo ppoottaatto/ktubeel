@@ -22,10 +22,10 @@ Ktubeel 是一个面向 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优�
   - 在线模式（后端发出 Encryption Request）自动回退：等客户端回应后双方切为纯字节透传，不破坏连接，只是不再做包级优化。
   - 兼容旧客户端：通道首 4 字节不是 `KTUB` 的客户端按原有 Tuberl 协议逐字节透传，老玩家照常进服。
 - **地址统一并自动探测**：只保留原有的 `p2p:`、`udp:`、`tcp:` 三种前缀；不需要任何特殊前缀来开启优化——模组对每条连接先发 Ktubeel 握手，对端是 `ktubeeld` 就自动启用压缩/引用/缓存，是旧网关或普通服务端就自动退回原始字节透传（失败结果缓存 60 秒）。
-- **TCP 压缩传输**：`ktubeeld -port-tcp` 现在同时支持 Ktubeel 与原始字节转发；`tcp:` 地址走该 TCP 路径并自动探测。`-port-tcp` 与原版直连端口都可被模组客户端自动识别并启用优化。
+- **TCP 压缩传输**：`ktubeeld -port-tcp` 现在同时支持 Ktubeel 与原始字节转发；`tcp:<密码>` 地址（经 rendezvous 查到公网 IPv6 后走 TCP）与原版直连 `主机:端口` 到 TCP 监听端口，都会自动探测并启用优化。
 - **原版直连也能压缩**：在游戏内直接用 `主机:端口` 连接 `ktubeeld` 的 TCP 监听端口时，模组会经本地桥接自动探测并启用 Ktubeel；连接普通服务器则透明 TCP 转发（单人游戏不受影响）。
 - **掉线等待重连（会话恢复）**：协商启用 Ktubeel 的连接在物理链路中断后不再立刻断线——客户端保持游戏内连接并自动重连（最长约 15 秒），网关保留 Minecraft 服务端连接、记录层字典与重复包缓存；重连成功后通过 `KTUR`/`KTRA` 握手按已完整解码的字节偏移续传（每方向保留最近 2 MiB 历史，会话 token 鉴权），玩家留在服务器里继续游戏。正常退出与服务端断开用 `RecordBye` 干净结束；超过恢复窗口或历史不足时按正常断线处理。`p2p:`/`udp:` 重连会重建通道并在底层路径失效时重新打洞。
-- **与 Tuberl 兼容**：隧道握手、加密与 PSK 派生沿用同一作者的 Tuberl 1.1.0；旧版 `tuberld` 服务端可被自动识别并退回纯字节透传（不压缩也可正常进入），`ktubeeld` 也兼容旧 Tuberl 客户端与直接连接 TCP 监听的原版客户端。
+- **与 Tuberl 兼容**：隧道握手、加密与 PSK 派生沿用我的 Tuberl 1.1.0；旧版 `tuberld` 服务端可被自动识别并退回纯字节透传（不压缩也可正常进入），`ktubeeld` 也兼容旧 Tuberl 客户端与直接连接 TCP 监听的原版客户端。
 - **自带传输层**：自实现 KCP 可靠流、每个数据报 AES-GCM 加密、密钥交换与 PSK 认证、IPv4/IPv6 双栈、`-proxy-protocol` 透传玩家地址。
 - **实测结果**（真实 Leaf 26.3 离线服、`network-compression-threshold=256`，直接对照原版线缆流量）：
   - 原版对照（脚本化登录 + 配置 + 出生点 15 秒，共 305 帧）：解压后 payload 2,380,939 B，原版 TCP 线缆实际只发了 205,777 B（原版逐包 zlib 已把它压到 8.6%）；
@@ -80,4 +80,4 @@ IPv6 直连:tcp:my-secret
 - `README.md`：总览、地址说明与构建/测试
 - `docs/KTUBEEL.md`：Ktubeel 流协议 v1 规范与自动探测说明
 - `docs/ARCHITECTURE.md`、`docs/NAT-TRAVERSAL.md`、`docs/RENDEZVOUS.md`：隧道、打洞与信令细节
-- 许可：LGPL-3.0-only；Ktubeel 与 [Tuberl](https://github.com/ppoottaatto/tuberl) 为同一作者的项目，隧道/传输/模组基础源自 Tuberl（见 `NOTICE`），Ktubeel 新增部分同样以 LGPL-3.0-only 发布。
+- 许可：LGPL-3.0-only；Ktubeel 和 [Tuberl](https://github.com/ppoottaatto/tuberl) 都是我的项目，隧道/传输/模组基础来自 Tuberl（见 `NOTICE`），Ktubeel 新增部分同样以 LGPL-3.0-only 发布。

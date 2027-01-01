@@ -1,7 +1,7 @@
 Ktubeel — GNU Lesser General Public License v3.0 (LGPL-3.0-only)
 
 This project is licensed under LGPL-3.0-only, the same license as Tuberl
-(https://github.com/ppoottaatto/tuberl), the same author's project from which
+(https://github.com/ppoottaatto/tuberl), another project of mine from which
 its tunnel, transport, Fabric client and build tooling are derived.
 
   LICENSE        the GNU Lesser General Public License, version 3

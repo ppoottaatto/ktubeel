@@ -4,11 +4,11 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 
 - **服务端零改动**：不需要安装任何插件或模组，`ktubeeld` 只通过本地 TCP 连接原版 Minecraft 服务端；
 - **自动识别**：模组对每条连接都会自动探测对端是否支持 Ktubeel，支持则启用优化，不支持则退回原始字节透传，兼容旧网关与普通服务器；
-- **两种传输都支持**：UDP（KCP + AES-GCM + P2P 打洞，隧道层沿用同一作者的 [Tuberl](https://github.com/ppoottaatto/tuberl)）与 TCP（`-port-tcp` 监听，Ktubeel 或原始字节转发）；
+- **两种传输都支持**：UDP（KCP + AES-GCM + P2P 打洞，隧道层沿自我的另一个项目 [Tuberl](https://github.com/ppoottaatto/tuberl)）与 TCP（`-port-tcp` 监听，Ktubeel 或原始字节转发）；
 - **掉线等待重连**：网络闪断时客户端不会退出游戏，网关保留服务端连接与会话状态，在恢复窗口内重连成功后继续原字节流，玩家留在服务器里；
 - **不改动游戏**：只改变传输编码，不解析 play 阶段数据包，与插件、模组、游戏版本无关。
 
-> 许可证：**LGPL-3.0-only**，与同一作者的 Tuberl 相同（见 `LICENSE`、`GPL-3.0.txt`、`NOTICE`）。
+> 许可证：**LGPL-3.0-only**，与我的 Tuberl 相同（见 `LICENSE`、`GPL-3.0.txt`、`NOTICE`）。
 
 ## 工作原理
 
@@ -176,4 +176,4 @@ stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98
 
 ## 许可
 
-LGPL-3.0-only。Ktubeel 与 [Tuberl](https://github.com/ppoottaatto/tuberl) 为同一作者的项目；隧道、传输、Fabric 客户端与构建工具源自 Tuberl，Ktubeel 协议与优化层为新增部分，均以 LGPL-3.0-only 发布。
+LGPL-3.0-only。Ktubeel 和 [Tuberl](https://github.com/ppoottaatto/tuberl) 都是我的项目；隧道、传输、Fabric 客户端与构建工具来自 Tuberl，Ktubeel 协议与优化层为新增部分，均以 LGPL-3.0-only 发布。
