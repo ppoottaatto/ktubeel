@@ -130,7 +130,10 @@ stats raw_in=98629 client_raw=301 tunnel_out=918 refs=2 ref_bytes=65536 raw_pack
 
 本仓库不使用本地 Gradle 依赖，全部构建交给 GitHub Actions（push 触发）：
 
-- `tunnel (go)`：`go vet ./...`、`go test ./...`，交叉编译 7 个服务端/客户端工具到 `dist/`；
+- `tunnel (go)`：Go 1.27 + `go vet ./...`、`go test ./...`，交叉编译 7 个服务端/客户端工具到 `dist/`；
+  > 网关必须用 **Go 1.27+** 编译：Go 1.25/1.26 的 `compress/flate` 存在预置字典 + stored 块
+  > 输出损坏的 bug（详见 [docs/KTUBEEL.md](docs/KTUBEEL.md) 记录层一节），`tunnel/go.mod`
+  > 已声明 `go 1.27`，且 `ktubeeld` 启动自检发现旧工具链时会自动退化并打 warning。
 - `mod (gradle)`：Java 25 + Gradle，`./gradlew :transport:test :mod:build :mod-1.21.11:build :transport:cliJar`，
   并校验两个模组 jar 中声明的 mixin 类都存在；其中 `:transport:test` 包含 Ktubeel 协议单测
   与会话测试；

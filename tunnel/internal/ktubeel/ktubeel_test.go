@@ -267,6 +267,43 @@ func TestRecordRoundTripAndDictionary(t *testing.T) {
 	}
 }
 
+func TestFlateDictionarySupport(t *testing.T) {
+	// Go 1.25/1.26 compress/flate leaks the preset dictionary into stored
+	// blocks of WriterDict streams; tunnel/go.mod requires Go 1.27+.
+	if !flateDictOK() {
+		t.Fatal("this Go toolchain cannot encode preset-dictionary DEFLATE streams; build with Go 1.27 or newer")
+	}
+}
+
+func TestRecordIncompressibleWithDictionary(t *testing.T) {
+	// A non-empty history followed by an incompressible record is exactly the
+	// case that used to desync the reader (see flateDictOK).
+	var wire bytes.Buffer
+	w := NewRecordWriter(&wire)
+	seed := append([]byte{RecordRawPacket}, bytes.Repeat([]byte("seed;"), 100)...)
+	big := make([]byte, 2049)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	big[0] = 0x25
+	plain := append([]byte{RecordRawPacket}, big...)
+	for i, rec := range [][]byte{seed, plain, plain} {
+		if err := w.WriteRecord(rec); err != nil {
+			t.Fatalf("WriteRecord %d: %v", i, err)
+		}
+	}
+	r := NewRecordReader(bytes.NewReader(wire.Bytes()))
+	for i, want := range [][]byte{seed, plain, plain} {
+		got, err := r.ReadRecord()
+		if err != nil {
+			t.Fatalf("ReadRecord %d: %v", i, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("record %d mismatch: got %d bytes, want %d", i, len(got), len(want))
+		}
+	}
+}
+
 func TestSessionRing(t *testing.T) {
 	r := NewSessionRing(1000)
 	h1, h2, h3 := HashPayload([]byte("one")), HashPayload([]byte("two")), HashPayload([]byte("three"))

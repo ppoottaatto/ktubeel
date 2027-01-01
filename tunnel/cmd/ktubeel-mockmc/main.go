@@ -8,8 +8,9 @@
 //  4. small packet, twice
 //  5. every serverbound frame is echoed back verbatim as a clientbound frame
 //
-// The big packet is produced by BigPayload: id byte 0x1f followed by
-// (i*31+7) & 0xff for every following byte.
+// The big packet is produced by BigPayload: id byte 0x1f followed by an
+// incompressible xorshift32 stream (so the gateway has to take the stored /
+// raw deflate path for it, which is the fragile case for preset dictionaries).
 package main
 
 import (
@@ -37,8 +38,12 @@ func BigPayload(size int) []byte {
 	}
 	out := make([]byte, size)
 	out[0] = 0x1F
+	x := uint32(0x9e3779b9)
 	for i := 1; i < size; i++ {
-		out[i] = byte((i*31 + 7) & 0xff)
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		out[i] = byte(x)
 	}
 	return out
 }

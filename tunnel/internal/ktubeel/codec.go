@@ -66,6 +66,10 @@ func Serve(stream io.ReadWriteCloser, backend net.Conn, logf func(string, ...any
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	if !flateDictOK() {
+		logf("warning: this Go toolchain writes corrupt DEFLATE streams with a preset dictionary; " +
+			"cross-record dictionary compression is disabled (build with Go 1.27 or newer)")
+	}
 	defer func() {
 		stream.Close()
 		backend.Close()

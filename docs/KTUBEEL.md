@@ -56,6 +56,14 @@ data      compLen 字节        原始 DEFLATE（nowrap）压缩数据
   并把 `hist` 作为 preset dictionary；接收方对称。历史只由明文派生，无需在线路上传输，
   两端永远一致。因此连续相同或相似的包第二次起压缩率极高（实测重复 32 KiB 区块包约
   20 字节）。
+- **构建要求（Go 1.27+）**：Go 1.25 / 1.26 的 `compress/flate` 在 `NewWriterDict`
+  第一个块走 stored（未压缩存储）分支时会把预设字典的字节一起写进输出，对端按字典解压
+  出来的是「历史 + 记录」而不是记录本身（随机 / 不可压缩的记录必然触发，Go 1.27 重写
+  flate 后已修复，Java 侧 zlib `Deflater.setDictionary` 无此问题）。因此
+  `tunnel/go.mod` 声明 `go 1.27`，`ktubeeld` 必须用 Go 1.27 或更新版本编译；
+  `record.go` 另外在进程启动时做一次确定性自检，若工具链仍有该缺陷则自动退化为不带字典
+  的普通 DEFLATE 流（协议仍可互通，只是失去跨记录字典收益），并在网关日志打印 warning。
+  互操作测试的 big 包特意使用不可压缩的 xorshift 数据以覆盖这条路径。
 - 记录类型：
 
 | type | 名称 | body |

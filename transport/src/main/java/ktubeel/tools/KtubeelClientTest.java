@@ -96,8 +96,12 @@ public final class KtubeelClientTest {
         }
         byte[] out = new byte[size];
         out[0] = 0x1F;
+        int x = 0x9e3779b9;
         for (int i = 1; i < size; i++) {
-            out[i] = (byte) ((i * 31 + 7) & 0xff);
+            x ^= x << 13;
+            x ^= x >>> 17;
+            x ^= x << 5;
+            out[i] = (byte) x;
         }
         return out;
     }

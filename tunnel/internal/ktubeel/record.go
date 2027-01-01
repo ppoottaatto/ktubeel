@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 // Record types carried inside the compressed record layer.
@@ -67,6 +68,46 @@ func NewRecordWriter(w io.Writer) *RecordWriter {
 	return &RecordWriter{w: w}
 }
 
+// flateDictOK reports whether this Go toolchain encodes preset-dictionary
+// streams correctly.  Go 1.25 and 1.26 have a bug in compress/flate: when the
+// first block of a WriterDict stream is stored uncompressed (which happens for
+// incompressible records), the dictionary bytes are written out together with
+// the block, so the peer inflates history+record instead of the record.  Go
+// 1.27 rewrote flate and does not have the bug, and tunnel/go.mod requires it;
+// the check below keeps a gateway built with an older toolchain interoperable
+// instead of silently corrupting the stream, at the cost of cross-record
+// dictionary compression.
+var flateDictOK = sync.OnceValue(func() bool {
+	dict := []byte{0x01, 0x02, 'p', 'l', 'a', 'y', 'e', 'r', '-', 'n', 'a', 'm', 'e'}
+	plain := make([]byte, 2049)
+	// xorshift32: deterministic, incompressible test payload.
+	x := uint32(2463534242)
+	for i := range plain {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		plain[i] = byte(x)
+	}
+	var buf bytes.Buffer
+	fw, err := flate.NewWriterDict(&buf, flate.DefaultCompression, dict)
+	if err != nil {
+		return false
+	}
+	if _, err := fw.Write(plain); err != nil {
+		return false
+	}
+	if err := fw.Close(); err != nil {
+		return false
+	}
+	fr := flate.NewReaderDict(bytes.NewReader(buf.Bytes()), dict)
+	got, err := io.ReadAll(fr)
+	fr.Close()
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(got, plain)
+})
+
 // WriteRecord compresses one plaintext (type byte + body) with the current
 // history as preset dictionary and writes it to the stream.
 func (rw *RecordWriter) WriteRecord(plain []byte) error {
@@ -74,7 +115,16 @@ func (rw *RecordWriter) WriteRecord(plain []byte) error {
 		return fmt.Errorf("ktubeel: invalid record plaintext size %d", len(plain))
 	}
 	var compressed bytes.Buffer
-	fw, err := flate.NewWriterDict(&compressed, flate.DefaultCompression, rw.hist)
+	var fw *flate.Writer
+	var err error
+	if flateDictOK() {
+		fw, err = flate.NewWriterDict(&compressed, flate.DefaultCompression, rw.hist)
+	} else {
+		// Broken toolchain: emit a standard dictionary-free stream.  The
+		// reader still supplies its history to the inflater, which is harmless
+		// when the stream never references it.
+		fw, err = flate.NewWriter(&compressed, flate.DefaultCompression)
+	}
 	if err != nil {
 		return err
 	}
