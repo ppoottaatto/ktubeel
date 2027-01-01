@@ -20,6 +20,13 @@ active = []
 
 
 def close_pair(pair):
+    # shutdown() first: on Linux a close() in another thread does not wake a
+    # thread blocked in recv(), and the peer may not see EOF until then.
+    for sock in pair:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
     for sock in pair:
         try:
             sock.close()
