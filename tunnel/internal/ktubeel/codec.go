@@ -151,9 +151,13 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 			return
 		}
 		batch := flags&FlagBatch != 0
+		statsOK := flags&FlagStats != 0
 		ackFlags := FlagResume
 		if batch {
 			ackFlags |= FlagBatch
+		}
+		if statsOK {
+			ackFlags |= FlagStats
 		}
 		if err := writeAckExt(stream, ProtocolVersion, ackFlags, AckOK, &token); err != nil {
 			backend.Close()
@@ -178,6 +182,7 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 			reader:        link,
 			writer:        link,
 			batch:         batch,
+			sendStats:     statsOK,
 		}
 		s.serve()
 		return
@@ -191,9 +196,13 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 		return
 	}
 	batch := flags&FlagBatch != 0
+	statsOK := flags&FlagStats != 0
 	ackFlags := uint32(0)
 	if batch {
-		ackFlags = FlagBatch
+		ackFlags |= FlagBatch
+	}
+	if statsOK {
+		ackFlags |= FlagStats
 	}
 	if err := writeAckExt(stream, ProtocolVersion, ackFlags, AckOK, nil); err != nil {
 		backend.Close()
@@ -211,6 +220,7 @@ func ServeStream(stream io.ReadWriteCloser, dial func() (net.Conn, error), logf 
 		reader:        stream,
 		writer:        stream,
 		batch:         batch,
+		sendStats:     statsOK,
 	}
 	s.serve()
 }
@@ -267,6 +277,7 @@ type serverSession struct {
 	stats         Stats
 	backendWire   atomic.Int64
 	batch         bool
+	sendStats     bool
 }
 
 func readWithTimeout(r io.Reader, n int, timeout time.Duration) ([]byte, error) {
@@ -488,6 +499,7 @@ func (s *serverSession) downlink(writer *RecordWriter, bw *batchWriter) error {
 		}
 		return nil
 	}
+	var lastStats time.Time
 	for {
 		mode := s.framing.Mode()
 		payload, err := ReadFrame(backend, mode)
@@ -530,6 +542,15 @@ func (s *serverSession) downlink(writer *RecordWriter, bw *batchWriter) error {
 			if qualifying {
 				s.ring.Add(h, len(payload))
 			}
+		}
+		if s.sendStats && !encryptionRequest && time.Since(lastStats) >= time.Second {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := writer.WriteRecord(BuildServerStats(uint64(s.backendWire.Load()))); err != nil {
+				return err
+			}
+			lastStats = time.Now()
 		}
 		s.stats.TunnelOut = writer.BytesWritten
 

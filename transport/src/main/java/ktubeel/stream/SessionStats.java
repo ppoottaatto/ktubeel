@@ -6,12 +6,15 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Live traffic counters of one local connection, read by the in-game overlay.
  *
- * <p>Baseline counters sum the Minecraft packet payload bytes exchanged with
- * the game over its loopback TCP connection: that is what a vanilla connection
- * would carry (minus the per-frame length prefixes). Wire counters sum the
- * Ktubeel record stream bytes actually sent to and received from the gateway.
- * Neither figure includes KCP/UDP/IP or TCP/IP headers, so the savings shown in
- * the overlay use the same basis as the gateway's {@code saved_wire} figure.</p>
+ * <p>Baseline counters measure the vanilla TCP bytes the game itself would
+ * exchange: the upload side counts bytes read from the local Minecraft socket
+ * (vanilla frames, already compressed by the game when compression is on),
+ * and the download side is the gateway's cumulative byte count read from the
+ * Minecraft server, reported through {@code RecordServerStats}. Wire counters
+ * sum the Ktubeel record stream bytes actually sent to and received from the
+ * gateway. Neither figure includes KCP/UDP/IP or TCP/IP headers, so the savings
+ * shown in the overlay use the same basis as the gateway's {@code saved_wire}
+ * figure.</p>
  *
  * <p>{@link #current()} always points at the most recently opened session so
  * the overlay keeps showing the last numbers after a disconnect.</p>
@@ -24,8 +27,10 @@ public final class SessionStats {
     private final boolean ktubeel;
     private final long openedAt = System.currentTimeMillis();
 
-    private final AtomicLong baselineRx = new AtomicLong();
-    private final AtomicLong baselineTx = new AtomicLong();
+    /** Cumulative vanilla bytes read from the local Minecraft socket (upload baseline). */
+    private final AtomicLong vanillaTx = new AtomicLong();
+    /** Gateway reported cumulative vanilla bytes read from the server; -1 until known. */
+    private final AtomicLong serverVanillaRx = new AtomicLong(-1);
     private final AtomicLong wireRx = new AtomicLong();
     private final AtomicLong wireTx = new AtomicLong();
     private final AtomicLong references = new AtomicLong();
@@ -71,16 +76,23 @@ public final class SessionStats {
         return openedAt;
     }
 
-    public void addBaselineRx(long n) {
+    /** Counts bytes read from the local Minecraft socket (vanilla upload bytes). */
+    public void addVanillaTx(long n) {
         if (n > 0) {
-            baselineRx.addAndGet(n);
+            vanillaTx.addAndGet(n);
         }
     }
 
-    public void addBaselineTx(long n) {
-        if (n > 0) {
-            baselineTx.addAndGet(n);
+    /** Records the gateway's cumulative vanilla download byte count. */
+    public void setServerVanillaRx(long n) {
+        if (n >= 0) {
+            serverVanillaRx.set(n);
         }
+    }
+
+    /** True once the gateway reported its vanilla download byte count. */
+    public boolean hasServerStats() {
+        return serverVanillaRx.get() >= 0;
     }
 
     public void addWireRx(long n) {
@@ -135,12 +147,15 @@ public final class SessionStats {
         return ended;
     }
 
-    public long baselineRx() {
-        return baselineRx.get();
+    /** Vanilla download bytes reported by the gateway, or 0 before the first report. */
+    public long vanillaRx() {
+        long value = serverVanillaRx.get();
+        return value < 0 ? 0 : value;
     }
 
-    public long baselineTx() {
-        return baselineTx.get();
+    /** Vanilla upload bytes read from the local Minecraft socket. */
+    public long vanillaTx() {
+        return vanillaTx.get();
     }
 
     public long wireRx() {

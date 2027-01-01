@@ -49,6 +49,13 @@ public final class Ktubeel {
      */
     public static final int FLAG_BATCH = 2;
 
+    /**
+     * Hello/ack capability flag for periodic server traffic updates: the
+     * gateway reports its cumulative vanilla wire bytes read from the
+     * Minecraft server so the overlay can show an honest baseline.
+     */
+    public static final int FLAG_STATS = 4;
+
     /** Bound of one RecordBatch plaintext; small packets are packed until this or the delay. */
     public static final int BATCH_MAX_PLAIN = 16 << 10;
     /** Delay before a partially filled batch is sent. */
@@ -86,6 +93,8 @@ public final class Ktubeel {
     public static final byte RECORD_BYE = 0x04;
     /** Carries several raw packet / reference entries in one compressed record. */
     public static final byte RECORD_BATCH = 0x05;
+    /** Gateway → client: cumulative vanilla wire bytes read from the Minecraft server. */
+    public static final byte RECORD_SERVER_STATS = 0x06;
 
     /** Shared DEFLATE dictionary size. */
     public static final int HISTORY_SIZE = 32768;

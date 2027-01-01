@@ -43,6 +43,7 @@ status   u8                               1 字节
   status：`0` 接受；`1` 版本不符（此 version 字段为网关支持的版本）；`2` manifest 过大；`3` 后端不可达。
 - **会话恢复协商（flag bit 0）**：客户端在 hello 的 flags 里置 `1` 表示支持恢复；网关若支持，在 ack 的 flags 里同样置 `1`，并在 11 字节 ack 之后紧接 16 字节随机会话 token；否则 flags 为 `0` 且没有 token，双方退回不支持恢复的普通会话。旧客户端（flags=0）与旧网关（ack flags=0）都保持原有行为。
 - **批量记录协商（flag bit 1）**：客户端在 hello 的 flags 里置 `2` 表示支持 `RecordBatch`；网关若支持，在 ack 的 flags 里同样置 `2`。只有 ack 置位时双方才发送/接受批量记录；旧客户端（不置 `2`）与旧网关（回 flags 不含 `2`）仍逐包记录，行为不变。bit 0 与 bit 1 相互独立。
+- **统计上报协商（flag bit 2）**：客户端在 hello 的 flags 里置 `4` 表示希望网关上报原版线缆基线；网关若支持，在 ack 的 flags 里同样置 `4`，并在会话中周期发送 `RecordServerStats`（见第 2 节）。未协商时网关不发送该记录，旧客户端也不会收到未知类型。
 - `hashes` 是客户端对同内容 payload 的缓存声明（来自本地 `ktubeel-cache/` 目录，最多 2048
   个，最近使用的优先）。网关只会在**登录阶段结束后**用这些哈希发引用，绝不会用于登录包。
 - 客户端在收到 Ack 且 `status == 0`、`version == 1` 之后才开始原版 Minecraft 协议交互。
@@ -96,6 +97,7 @@ data      compLen 字节        原始 DEFLATE（nowrap）压缩数据
 | `0x03` | `RecordRawSwitch` | 空（客户端 → 网关，见第 4 节） |
 | `0x04` | `RecordBye` | 空（任一方 → 对方；干净关闭会话，不触发恢复等待） |
 | `0x05` | `RecordBatch` | 若干入口：`[type u8][bodyLen u32 BE][body]…`（仅在协商了 flag bit 1 后出现） |
+| `0x06` | `RecordServerStats` | `u64 big-endian`：网关本会话累计从 Minecraft 服务端读到的原版线缆字节（仅网关 → 客户端，仅在协商了 flag bit 2 后出现） |
 
 - `RecordBatch`（0x05）：明文为 `0x05` 后跟 1 个或多个入口，每个入口 = `subType u8`（只允许
   `0x01` 原始包或 `0x02` 引用，不允许嵌套批） + `bodyLen u32 big-endian` + `body`。
@@ -107,6 +109,10 @@ data      compLen 字节        原始 DEFLATE（nowrap）压缩数据
 - 批量策略（双方实现一致）：单个入口超过 16384 字节时立即按原记录类型单独发送；否则小包
   在 16384 字节明文上限内累积，达到上限立即发出，或由 4 ms 定时器刷出；会话空闲时不会留下
   未发的 batch（定时器保证最多延迟 4 ms）。
+- `RecordServerStats`（0x06）：body 为 8 字节大端无符号整数，等于网关在该会话中从 Minecraft
+  服务端 TCP 读到的原始字节累计值（含原版长度前缀与逐包 zlib 压缩后的 body，不含 TCP/IP 头）。
+  网关在发送客户端下行帧之后、距上次上报满 1 秒（或会话首帧）时先刷出待发 batch，再单独发送
+  该记录；客户端用它作为面板的「原版预估·下载」基线（与网关 `saved_wire` 同口径）。
 - 客户端不得发送 `RecordRef`；网关收到即以协议错误断开。
 - 记录层不提供完整性校验（DEFLATE 本身没有 CRC）；UDP/KCP 通道的完整性由下层每个数据报的
   AES-GCM 保证；TCP 通道与原版直连一样依赖 TCP 校验和，不额外加密。

@@ -26,6 +26,9 @@ const (
 	// RecordBatch carries several raw packet / reference entries in one
 	// compressed record (only after FlagBatch was negotiated).
 	RecordBatch byte = 0x05
+	// RecordServerStats carries the gateway's cumulative vanilla wire bytes
+	// read from the Minecraft server for this session (only after FlagStats).
+	RecordServerStats byte = 0x06
 )
 
 const (
@@ -213,5 +216,13 @@ func BuildRef(h Hash) []byte {
 	var plain [1 + len(Hash{})]byte
 	plain[0] = RecordRef
 	copy(plain[1:], h[:])
+	return plain[:]
+}
+
+// BuildServerStats builds a RecordServerStats plaintext.
+func BuildServerStats(vanillaWire uint64) []byte {
+	var plain [1 + 8]byte
+	plain[0] = RecordServerStats
+	binary.BigEndian.PutUint64(plain[1:], vanillaWire)
 	return plain[:]
 }

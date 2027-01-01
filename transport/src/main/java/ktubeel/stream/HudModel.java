@@ -25,6 +25,7 @@ public final class HudModel {
     private long lastResumptions = -1;
     private boolean lastFallback;
     private boolean lastEnded;
+    private boolean lastHaveRx;
 
     public Mode mode() {
         return mode;
@@ -64,20 +65,24 @@ public final class HudModel {
             lastRecovering = false;
             lastFallback = false;
             lastEnded = false;
+            lastHaveRx = false;
         }
         boolean recovering = stats != null && stats.recovering();
         long resumptions = stats == null ? 0 : stats.resumptions();
         boolean fallback = stats != null && stats.rawFallback();
         boolean ended = stats != null && stats.ended();
+        boolean haveRx = stats != null && stats.hasServerStats();
         boolean statusChanged = recovering != lastRecovering || resumptions != lastResumptions
-                || fallback != lastFallback || ended != lastEnded;
+                || fallback != lastFallback || ended != lastEnded || haveRx != lastHaveRx;
         if (nowMillis < nextSample && !statusChanged && table.size() > 0) {
             return;
         }
         if (stats != null && nowMillis >= nextSample) {
             nextSample = nowMillis + 1000L;
-            baseRx.sample(nowMillis, stats.baselineRx());
-            baseTx.sample(nowMillis, stats.baselineTx());
+            if (haveRx) {
+                baseRx.sample(nowMillis, stats.vanillaRx());
+            }
+            baseTx.sample(nowMillis, stats.vanillaTx());
             wireRx.sample(nowMillis, stats.wireRx());
             wireTx.sample(nowMillis, stats.wireTx());
         }
@@ -85,6 +90,7 @@ public final class HudModel {
         lastResumptions = resumptions;
         lastFallback = fallback;
         lastEnded = ended;
+        lastHaveRx = haveRx;
 
         table.clear();
         if (stats == null) {
@@ -106,6 +112,7 @@ public final class HudModel {
         } else if (resumptions > 0) {
             title += "  | 已自动恢复 " + resumptions + " 次";
         }
+        boolean haveRx = stats.hasServerStats();
         table.message(title, HudTable.TITLE);
         if (ended) {
             table.message("连接已断开", HudTable.MUTED);
@@ -114,31 +121,42 @@ public final class HudModel {
             table.message("已回退原始透传（检测到加密），不再统计节省", HudTable.WARN);
             return;
         }
+        if (!haveRx) {
+            table.message("等待网关上报原版下载流量（需 1.1.0 网关）", HudTable.MUTED);
+        }
 
-        double baseRxRate = baseRx.rate();
+        double baseRxRate = haveRx ? baseRx.rate() : 0;
         double baseTxRate = baseTx.rate();
         double wireRxRate = wireRx.rate();
         double wireTxRate = wireTx.rate();
-        long baseRxBytes = stats.baselineRx();
-        long baseTxBytes = stats.baselineTx();
+        long baseRxBytes = haveRx ? stats.vanillaRx() : 0;
+        long baseTxBytes = stats.vanillaTx();
         long wireRxBytes = stats.wireRx();
         long wireTxBytes = stats.wireTx();
-        double baseRate = baseRxRate + baseTxRate;
+        double baseRate = haveRx ? baseRxRate + baseTxRate : 0;
         double wireRate = wireRxRate + wireTxRate;
-        long baseTotal = baseRxBytes + baseTxBytes;
+        long baseTotal = haveRx ? baseRxBytes + baseTxBytes : 0;
         long wireTotal = wireRxBytes + wireTxBytes;
 
         table.gap(3);
         if (mode == Mode.COMPACT) {
-            String change = savingSuffix(baseRate, wireRate);
-            table.message("总带宽  " + TrafficFormat.mbps(wireRate)
-                    + "（原版预估 " + TrafficFormat.mbps(baseRate) + change + "）",
-                    rateColor(baseRate, wireRate));
-            long saved = baseTotal - wireTotal;
-            if (saved >= 0) {
-                table.message("预计节省  " + TrafficFormat.bytes(saved), HudTable.GOOD);
+            if (!haveRx) {
+                table.message("总带宽  " + TrafficFormat.mbps(wireRate) + "（原版预估等待网关上报）", HudTable.TEXT);
             } else {
-                table.message("额外开销  " + TrafficFormat.bytes(-saved), HudTable.WARN);
+                String change = savingSuffix(baseRate, wireRate);
+                table.message("总带宽  " + TrafficFormat.mbps(wireRate)
+                        + "（原版预估 " + TrafficFormat.mbps(baseRate) + change + "）",
+                        rateColor(baseRate, wireRate));
+            }
+            if (!haveRx) {
+                table.message("节省统计：等待网关上报", HudTable.MUTED);
+            } else {
+                long saved = baseTotal - wireTotal;
+                if (saved >= 0) {
+                    table.message("预计节省  " + TrafficFormat.bytes(saved), HudTable.GOOD);
+                } else {
+                    table.message("额外开销  " + TrafficFormat.bytes(-saved), HudTable.WARN);
+                }
             }
             return;
         }
@@ -153,11 +171,15 @@ public final class HudModel {
         comparison("合计流量", baseTotal, wireTotal, FORMAT_BYTES);
 
         table.gap(3);
-        long saved = baseTotal - wireTotal;
-        if (saved >= 0) {
-            table.message("预计节省 " + TrafficFormat.bytes(saved), HudTable.GOOD);
+        if (!haveRx) {
+            table.message("节省统计：等待网关上报", HudTable.MUTED);
         } else {
-            table.message("额外开销 " + TrafficFormat.bytes(-saved), HudTable.WARN);
+            long saved = baseTotal - wireTotal;
+            if (saved >= 0) {
+                table.message("预计节省 " + TrafficFormat.bytes(saved), HudTable.GOOD);
+            } else {
+                table.message("额外开销 " + TrafficFormat.bytes(-saved), HudTable.WARN);
+            }
         }
         long refs = stats.references();
         if (refs > 0) {

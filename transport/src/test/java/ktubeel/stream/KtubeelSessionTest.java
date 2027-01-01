@@ -101,9 +101,8 @@ class KtubeelSessionTest {
             assertTrue(stats.ended());
             assertEquals(2, stats.references());
             assertEquals(40000, stats.referencedBytes());
-            // setCompression (2) + loginSuccess (14) + two referenced payloads (2 * 20000)
-            assertEquals(2 + 14 + 40000, stats.baselineRx());
-            assertEquals(600 + 6, stats.baselineTx());
+            assertFalse(stats.hasServerStats(), "no stats record was sent by the fake gateway");
+            assertTrue(stats.vanillaTx() > 0, "local Minecraft socket bytes should be counted");
             assertTrue(stats.wireRx() > 0);
             assertTrue(stats.wireTx() > 0);
             assertTrue(stats.wireRx() + stats.wireTx() > 0);
@@ -263,6 +262,13 @@ class KtubeelSessionTest {
             writeAck(gwOut, Ktubeel.PROTOCOL_VERSION, Ktubeel.FLAG_BATCH, Ktubeel.STATUS_OK);
 
             Records.Writer gw = new Records.Writer(gwOut);
+            byte[] statsRecord = new byte[9];
+            statsRecord[0] = Ktubeel.RECORD_SERVER_STATS;
+            statsRecord[5] = 0x12;
+            statsRecord[6] = 0x34;
+            statsRecord[7] = 0x56;
+            statsRecord[8] = 0x78;
+            gw.writeRecord(statsRecord);
             byte[] first = {0x0A, 1, 2, 3};
             byte[] second = {0x0B, 4, 5, 6, 7};
             gw.writeRecord(batchOf(first, second));
@@ -271,6 +277,12 @@ class KtubeelSessionTest {
             McFraming.State mc = new McFraming.State();
             assertArrayEquals(first, McFraming.readFrame(mcIn, false, -1));
             assertArrayEquals(second, McFraming.readFrame(mcIn, false, -1));
+            long deadline = System.currentTimeMillis() + 2000;
+            while (!SessionStats.current().hasServerStats() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10);
+            }
+            assertTrue(SessionStats.current().hasServerStats());
+            assertEquals(0x12345678L, SessionStats.current().vanillaRx());
 
             h.mcToBridge.close();
             h.awaitSession();
@@ -350,7 +362,7 @@ class KtubeelSessionTest {
         assertArrayEquals(Ktubeel.MAGIC_HELLO, Arrays.copyOfRange(head, 0, 4));
         int version = ((head[4] & 0xff) << 8) | (head[5] & 0xff);
         assertEquals(Ktubeel.PROTOCOL_VERSION, version);
-        assertEquals(Ktubeel.FLAG_BATCH, ((head[6] & 0xff) << 24) | ((head[7] & 0xff) << 16) | ((head[8] & 0xff) << 8) | (head[9] & 0xff));
+        assertEquals(Ktubeel.FLAG_BATCH | Ktubeel.FLAG_STATS, ((head[6] & 0xff) << 24) | ((head[7] & 0xff) << 16) | ((head[8] & 0xff) << 8) | (head[9] & 0xff));
         int count = ((head[10] & 0xff) << 24) | ((head[11] & 0xff) << 16) | ((head[12] & 0xff) << 8) | (head[13] & 0xff);
         List<String> hashes = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {

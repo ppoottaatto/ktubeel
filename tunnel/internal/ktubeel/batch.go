@@ -14,6 +14,11 @@ const (
 	// receiving one record per packet.
 	FlagBatch uint32 = 1 << 1
 
+	// FlagStats is the hello/ack capability flag for periodic
+	// RecordServerStats updates (cumulative vanilla wire bytes read from the
+	// Minecraft server, used as the download baseline by the overlay).
+	FlagStats uint32 = 1 << 2
+
 	// BatchMaxPlain bounds the plaintext of one RecordBatch. Small packets
 	// are packed until this size or BatchDelay, whichever comes first.
 	BatchMaxPlain = 16 << 10

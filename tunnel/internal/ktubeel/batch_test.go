@@ -205,3 +205,64 @@ func TestGatewayBatchesSmallClientboundPacketsWhenNegotiated(t *testing.T) {
 		t.Fatal("gateway session did not end")
 	}
 }
+
+func TestGatewayReportsVanillaBaselineWhenNegotiated(t *testing.T) {
+	clientIf, client := net.Pipe()
+	backendGW, backendSrv := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		ServeStream(clientIf, func() (net.Conn, error) { return backendGW, nil }, func(string, ...any) {})
+		close(done)
+	}()
+	t.Cleanup(func() {
+		client.Close()
+		backendSrv.Close()
+	})
+
+	go func() {
+		_, _ = client.Write(helloBytesFlags(ProtocolVersion, FlagBatch|FlagStats, nil))
+	}()
+	ack := readAck(t, client)
+	if ack.flags&FlagStats == 0 {
+		t.Fatalf("gateway did not negotiate stats, flags=%d", ack.flags)
+	}
+
+	mode := FrameMode{Compression: false}
+	payload := []byte{0x33, 1, 2, 3, 4, 5, 6, 7}
+	frame := frameBytes(t, mode, payload)
+	if _, err := backendSrv.Write(frame); err != nil {
+		t.Fatalf("write frame: %v", err)
+	}
+
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	reader := NewRecordReader(client)
+	var got uint64
+	found := false
+	for !found {
+		plain, err := reader.ReadRecord()
+		if err != nil {
+			t.Fatalf("ReadRecord: %v", err)
+		}
+		switch plain[0] {
+		case RecordServerStats:
+			if len(plain) != 9 {
+				t.Fatalf("stats record length = %d", len(plain))
+			}
+			got = binary.BigEndian.Uint64(plain[1:])
+			found = true
+		case RecordRawPacket, RecordBatch:
+			// data record precedes the first stats report
+		default:
+			t.Fatalf("unexpected record type %d", plain[0])
+		}
+	}
+	if got != uint64(len(frame)) {
+		t.Fatalf("reported vanilla baseline = %d, want %d", got, len(frame))
+	}
+	backendSrv.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("gateway session did not end")
+	}
+}

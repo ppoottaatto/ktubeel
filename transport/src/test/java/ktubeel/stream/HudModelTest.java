@@ -72,17 +72,17 @@ class HudModelTest {
         model.cycleMode();
         assertEquals(HudModel.Mode.DETAILED, model.mode());
 
-        stats.addBaselineRx(1_000_000);
+        stats.setServerVanillaRx(1_000_000);
         stats.addWireRx(50_000);
-        stats.addBaselineTx(5_000);
+        stats.addVanillaTx(5_000);
         stats.addWireTx(3_000);
         stats.addReference(4_096);
         model.update(stats, FONT, t0);
         assertTrue(model.table().width() > 0);
 
-        stats.addBaselineRx(1_000_000);
+        stats.setServerVanillaRx(2_000_000);
         stats.addWireRx(50_000);
-        stats.addBaselineTx(5_000);
+        stats.addVanillaTx(5_000);
         stats.addWireTx(3_000);
         model.update(stats, FONT, t0 + 1000);
         HudTable table = model.table();
@@ -116,6 +116,36 @@ class HudModelTest {
         stats.finish();
     }
 
+
+    @Test
+    void waitsForGatewayBaselineAndKeepsHonestNegativeSavings() {
+        HudModel model = new HudModel();
+        model.cycleMode();
+        SessionStats stats = SessionStats.open("TCP");
+        long t0 = stats.openedAt();
+        stats.addVanillaTx(500);
+        stats.addWireTx(300);
+        model.update(stats, FONT, t0);
+        assertTrue(hasRow(model.table(), "等待网关上报"));
+        assertFalse(hasRow(model.table(), "预计节省 "));
+        assertTrue(hasRow(model.table(), "Ktubeel（TCP）"));
+
+        stats.addVanillaTx(500);
+        stats.addWireTx(600);
+        model.update(stats, FONT, t0 + 1000);
+        // Upload baseline is the real vanilla socket bytes, so a larger record
+        // stream shows as negative saving instead of a fake saving.
+        assertTrue(hasRow(model.table(), "500 B/s"));
+        assertTrue(hasRow(model.table(), "600 B/s"));
+        assertTrue(hasRow(model.table(), "-20.0%"));
+
+        stats.setServerVanillaRx(1_000_000);
+        model.update(stats, FONT, t0 + 1010);
+        assertFalse(hasRow(model.table(), "等待网关上报"));
+        assertTrue(hasRow(model.table(), "预计节省"));
+        stats.finish();
+    }
+
     @Test
     void fallbackAndRawConnectionsExplainWhyNoSavingsAreShown() {
         HudModel model = new HudModel();
@@ -128,7 +158,7 @@ class HudModelTest {
         raw.finish();
 
         SessionStats stats = SessionStats.open("TCP");
-        stats.addBaselineRx(10_000);
+        stats.setServerVanillaRx(10_000);
         stats.addWireRx(10_000);
         model.update(stats, FONT, stats.openedAt());
         assertTrue(hasRow(model.table(), "Ktubeel（TCP）"));

@@ -191,7 +191,8 @@ public final class KtubeelSession {
                                    LinkTransport tunnel, LinkTransport.Opener reopen,
                                    PayloadCache cache, Runnable onAbort, Consumer<String> log,
                                    long handshakeTimeoutMs, SessionStats stats) throws IOException {
-        BufferedInputStream local = new BufferedInputStream(localIn, 65536);
+        BufferedInputStream local = new BufferedInputStream(
+                new LocalCountingInput(localIn, stats), 65536);
         KtubeelSession probe = new KtubeelSession(local, localOut, tunnel.in(), tunnel.out(),
                 null, cache, onAbort, log, stats, false);
         boolean batch;
@@ -231,6 +232,34 @@ public final class KtubeelSession {
                 closeQuietly(tunnel.in());
                 closeQuietly(tunnel.out());
             }
+        }
+    }
+
+    /** Counts bytes read from the local Minecraft socket (vanilla upload baseline). */
+    private static final class LocalCountingInput extends FilterInputStream {
+        private final SessionStats stats;
+
+        LocalCountingInput(InputStream in, SessionStats stats) {
+            super(in);
+            this.stats = stats;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) {
+                stats.addVanillaTx(1);
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                stats.addVanillaTx(n);
+            }
+            return n;
         }
     }
 
@@ -297,7 +326,7 @@ public final class KtubeelSession {
         p += 4;
         hello[p++] = (byte) (Ktubeel.PROTOCOL_VERSION >>> 8);
         hello[p++] = (byte) Ktubeel.PROTOCOL_VERSION;
-        putU32(hello, p, (requestResume ? Ktubeel.FLAG_RESUME : 0) | Ktubeel.FLAG_BATCH);
+        putU32(hello, p, (requestResume ? Ktubeel.FLAG_RESUME : 0) | Ktubeel.FLAG_BATCH | Ktubeel.FLAG_STATS);
         p += 4;
         putU32(hello, p, manifest.size());
         p += 4;
@@ -433,7 +462,6 @@ public final class KtubeelSession {
                     return;
                 }
                 framing.observeServerbound(payload, 0, payload.length);
-                stats.addBaselineTx(payload.length);
                 boolean encryptionResponse = switchPending.get() && isEncryptionResponse(payload);
                 if (batcher != null) {
                     batcher.addRaw(payload, 0, payload.length);
@@ -541,6 +569,18 @@ public final class KtubeelSession {
                     }
                     p += bodyLen;
                 }
+            } else if (type == (Ktubeel.RECORD_SERVER_STATS & 0xff)) {
+                if (record.length != 9) {
+                    throw new IOException("ktubeel: malformed server stats record");
+                }
+                long vanillaWire = 0;
+                for (int i = 1; i < 9; i++) {
+                    vanillaWire = (vanillaWire << 8) | (record[i] & 0xff);
+                }
+                if (vanillaWire < 0) {
+                    throw new IOException("ktubeel: invalid server stats value");
+                }
+                stats.setServerVanillaRx(vanillaWire);
             } else if (type == (Ktubeel.RECORD_BYE & 0xff)) {
                 // The gateway closed the Minecraft connection cleanly.
                 return;
@@ -557,7 +597,6 @@ public final class KtubeelSession {
      *         opaque bytes, so the caller must stop reading records
      */
     private boolean deliverRawPacket(byte[] buf, int off, int len) throws IOException {
-        stats.addBaselineRx(len);
         // The mode in effect for THIS frame is the mode before its own effect
         // (a Set Compression frame is itself uncompressed).
         boolean compression = framing.compression();
@@ -592,7 +631,6 @@ public final class KtubeelSession {
         if (payload == null) {
             throw new IOException("ktubeel: gateway referenced a packet that is not cached: " + hash);
         }
-        stats.addBaselineRx(payload.length);
         stats.addReference(payload.length);
         boolean compression = framing.compression();
         int threshold = framing.threshold();
