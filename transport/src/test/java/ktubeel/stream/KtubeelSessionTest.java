@@ -93,6 +93,19 @@ class KtubeelSessionTest {
             h.awaitSession();
             assertNull(h.error, "session ended with error: " + h.error);
             assertFalse(h.sessionThread.isAlive());
+
+            SessionStats stats = SessionStats.current();
+            assertNotNull(stats);
+            assertTrue(stats.ktubeel());
+            assertTrue(stats.ended());
+            assertEquals(2, stats.references());
+            assertEquals(40000, stats.referencedBytes());
+            // setCompression (2) + loginSuccess (14) + two referenced payloads (2 * 20000)
+            assertEquals(2 + 14 + 40000, stats.baselineRx());
+            assertEquals(600 + 6, stats.baselineTx());
+            assertTrue(stats.wireRx() > 0);
+            assertTrue(stats.wireTx() > 0);
+            assertTrue(stats.wireRx() + stats.wireTx() > 0);
         }
     }
 
@@ -202,6 +215,9 @@ class KtubeelSessionTest {
             h.mcToBridge.close();
             h.awaitSession();
             assertNull(h.error, "session ended with error: " + h.error);
+            SessionStats stats = SessionStats.current();
+            assertNotNull(stats);
+            assertTrue(stats.rawFallback(), "the overlay must know the connection fell back to raw bytes");
         }
     }
 

@@ -2,6 +2,8 @@ package ktubeel.stream;
 
 import java.io.BufferedInputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -62,6 +64,7 @@ public final class KtubeelSession {
     private final PayloadCache cache;
     private final Runnable onAbort;
     private final Consumer<String> log;
+    private final SessionStats stats;
 
     private final McFraming.State framing = new McFraming.State();
     private final SessionRing ring = new SessionRing(Ktubeel.SESSION_RING_BYTES);
@@ -71,7 +74,8 @@ public final class KtubeelSession {
 
     private KtubeelSession(BufferedInputStream localIn, OutputStream localOut,
                            InputStream tunnelIn, OutputStream tunnelOut, ResumableLink link,
-                           PayloadCache cache, Runnable onAbort, Consumer<String> log) {
+                           PayloadCache cache, Runnable onAbort, Consumer<String> log,
+                           SessionStats stats) {
         this.localIn = localIn;
         this.localOut = localOut;
         this.tunnelIn = tunnelIn;
@@ -82,6 +86,7 @@ public final class KtubeelSession {
         } : onAbort;
         this.log = log == null ? message -> {
         } : log;
+        this.stats = stats;
     }
 
     /**
@@ -136,16 +141,40 @@ public final class KtubeelSession {
                            LinkTransport tunnel, LinkTransport.Opener reopen,
                            PayloadCache cache, Runnable onAbort, Consumer<String> log,
                            long handshakeTimeoutMs) throws IOException {
+        run(localIn, localOut, tunnel, reopen, cache, onAbort, log, handshakeTimeoutMs, null);
+    }
+
+    /**
+     * Same as {@link #run(InputStream, OutputStream, LinkTransport,
+     * LinkTransport.Opener, PayloadCache, Runnable, Consumer, long)} with a
+     * transport label shown by the in-game overlay (for example
+     * {@code "IPv4 P2P"} or {@code "TCP"}).
+     */
+    public static void run(InputStream localIn, OutputStream localOut,
+                           LinkTransport tunnel, LinkTransport.Opener reopen,
+                           PayloadCache cache, Runnable onAbort, Consumer<String> log,
+                           long handshakeTimeoutMs, String transportLabel) throws IOException {
+        SessionStats stats = SessionStats.open(transportLabel);
+        try {
+            runTracked(localIn, localOut, tunnel, reopen, cache, onAbort, log, handshakeTimeoutMs, stats);
+        } finally {
+            stats.finish();
+        }
+    }
+
+    private static void runTracked(InputStream localIn, OutputStream localOut,
+                                   LinkTransport tunnel, LinkTransport.Opener reopen,
+                                   PayloadCache cache, Runnable onAbort, Consumer<String> log,
+                                   long handshakeTimeoutMs, SessionStats stats) throws IOException {
         BufferedInputStream local = new BufferedInputStream(localIn, 65536);
         KtubeelSession probe = new KtubeelSession(local, localOut, tunnel.in(), tunnel.out(),
-                null, cache, onAbort, log);
+                null, cache, onAbort, log, stats);
         ResumableLink link;
         if (reopen != null) {
             byte[] token = probe.handshake(handshakeTimeoutMs, true);
             if (token != null) {
                 link = ResumableLink.client(token, tunnel, reopen, probe.log);
-                probe = new KtubeelSession(local, localOut, link.input(), link.output(),
-                        link, cache, onAbort, log);
+                stats.attachLink(link);
             } else {
                 // gateway does not support resume: keep using the transport streams
                 link = null;
@@ -154,6 +183,17 @@ public final class KtubeelSession {
             probe.handshake(handshakeTimeoutMs, false);
             link = null;
         }
+        InputStream trackedIn;
+        OutputStream trackedOut;
+        if (link != null) {
+            trackedIn = new CountingInput(link.input(), stats);
+            trackedOut = new CountingOutput(link.output(), stats);
+        } else {
+            trackedIn = new CountingInput(tunnel.in(), stats);
+            trackedOut = new CountingOutput(tunnel.out(), stats);
+        }
+        probe = new KtubeelSession(local, localOut, trackedIn, trackedOut,
+                link, cache, onAbort, log, stats);
         try {
             probe.serve();
         } finally {
@@ -163,6 +203,56 @@ public final class KtubeelSession {
                 closeQuietly(tunnel.in());
                 closeQuietly(tunnel.out());
             }
+        }
+    }
+
+    /** Counts plain wire bytes read from the tunnel. */
+    private static final class CountingInput extends FilterInputStream {
+        private final SessionStats stats;
+
+        CountingInput(InputStream in, SessionStats stats) {
+            super(in);
+            this.stats = stats;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) {
+                stats.addWireRx(1);
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                stats.addWireRx(n);
+            }
+            return n;
+        }
+    }
+
+    /** Counts plain wire bytes written to the tunnel. */
+    private static final class CountingOutput extends FilterOutputStream {
+        private final SessionStats stats;
+
+        CountingOutput(OutputStream out, SessionStats stats) {
+            super(out);
+            this.stats = stats;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            out.write(b);
+            stats.addWireTx(1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            out.write(b, off, len);
+            stats.addWireTx(len);
         }
     }
 
@@ -305,6 +395,7 @@ public final class KtubeelSession {
                     return;
                 }
                 framing.observeServerbound(payload, 0, payload.length);
+                stats.addBaselineTx(payload.length);
                 writer.writeRecord(Ktubeel.RECORD_RAW_PACKET, payload, 0, payload.length);
                 tunnelOut.flush();
                 if (switchPending.get() && isEncryptionResponse(payload)) {
@@ -313,6 +404,7 @@ public final class KtubeelSession {
                     if (link != null) {
                         link.disableRecovery();
                     }
+                    stats.markRawFallback();
                     log.accept("ktubeel: encryption response sent, switching to raw passthrough");
                     copy(localIn, tunnelOut);
                     abort();
@@ -360,6 +452,7 @@ public final class KtubeelSession {
             int type = record[0] & 0xff;
             if (type == (Ktubeel.RECORD_RAW_PACKET & 0xff)) {
                 int len = record.length - 1;
+                stats.addBaselineRx(len);
                 // The mode in effect for THIS frame is the mode before its own
                 // effect (a Set Compression frame is itself uncompressed).
                 boolean compression = framing.compression();
@@ -377,6 +470,7 @@ public final class KtubeelSession {
                     if (link != null) {
                         link.disableRecovery();
                     }
+                    stats.markRawFallback();
                     log.accept("ktubeel: encryption requested, switching to raw passthrough");
                     copy(tunnelIn, localOut);
                     return;
@@ -393,6 +487,8 @@ public final class KtubeelSession {
                 if (payload == null) {
                     throw new IOException("ktubeel: gateway referenced a packet that is not cached: " + hash);
                 }
+                stats.addBaselineRx(payload.length);
+                stats.addReference(payload.length);
                 boolean compression = framing.compression();
                 int threshold = framing.threshold();
                 framing.observe(payload, 0, payload.length);

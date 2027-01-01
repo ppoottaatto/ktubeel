@@ -1,0 +1,142 @@
+package ktubeel.stream;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.function.ToIntFunction;
+
+import org.junit.jupiter.api.Test;
+
+/** Tests the traffic overlay model and its pure formatting helpers. */
+class HudModelTest {
+
+    private static final ToIntFunction<String> FONT = text -> text.length() * 6;
+
+    private static boolean hasRow(HudTable table, String fragment) {
+        for (int r = 0; r < table.size(); r++) {
+            HudTable.Row row = table.row(r);
+            for (int c = 0; c < row.columns(); c++) {
+                if (row.cell(c).contains(fragment)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int indexOf(HudTable table, String fragment) {
+        for (int r = 0; r < table.size(); r++) {
+            HudTable.Row row = table.row(r);
+            for (int c = 0; c < row.columns(); c++) {
+                if (row.cell(c).contains(fragment)) {
+                    return r;
+                }
+            }
+        }
+        throw new AssertionError("no row containing " + fragment);
+    }
+
+    @Test
+    void windowComputesRollingRateAndResetsOnCounterRegression() {
+        TrafficWindow window = new TrafficWindow();
+        window.sample(1000, 1000);
+        assertEquals(0.0, window.rate(), 1e-9);
+        window.sample(2000, 2000);
+        assertEquals(1000.0, window.rate(), 1e-9);
+        window.sample(3000, 4000);
+        assertEquals(1500.0, window.rate(), 1e-9);
+        window.sample(4000, 100);
+        assertEquals(0.0, window.rate(), 1e-9);
+    }
+
+    @Test
+    void formattingUsesBinaryUnitsAndStablePercentages() {
+        assertEquals("512 B", TrafficFormat.bytes(512));
+        assertEquals("1.00 KiB", TrafficFormat.bytes(1024));
+        assertEquals("12.0 KiB/s", TrafficFormat.rate(12_288));
+        assertEquals("97.2%", TrafficFormat.percent(972, 1000));
+        assertEquals("-", TrafficFormat.percent(1, 0));
+        assertEquals("0.068 Mbps", TrafficFormat.mbps(8500));
+        assertEquals("45s", TrafficFormat.duration(45_000));
+        assertEquals("8m39s", TrafficFormat.duration(519_000));
+        assertEquals("1h02m", TrafficFormat.duration(3_720_000));
+    }
+
+    @Test
+    void detailedAndCompactModesReportSavings() {
+        HudModel model = new HudModel();
+        SessionStats stats = SessionStats.open("IPv4 P2P");
+        long t0 = stats.openedAt();
+        assertEquals(HudModel.Mode.OFF, model.mode());
+        model.cycleMode();
+        assertEquals(HudModel.Mode.DETAILED, model.mode());
+
+        stats.addBaselineRx(1_000_000);
+        stats.addWireRx(50_000);
+        stats.addBaselineTx(5_000);
+        stats.addWireTx(3_000);
+        stats.addReference(4_096);
+        model.update(stats, FONT, t0);
+        assertTrue(model.table().width() > 0);
+
+        stats.addBaselineRx(1_000_000);
+        stats.addWireRx(50_000);
+        stats.addBaselineTx(5_000);
+        stats.addWireTx(3_000);
+        model.update(stats, FONT, t0 + 1000);
+        HudTable table = model.table();
+        assertTrue(hasRow(table, "数据流"));
+        assertTrue(hasRow(table, "下载速率"));
+        assertTrue(hasRow(table, "合计流量"));
+        assertTrue(hasRow(table, "预计节省"));
+        assertTrue(hasRow(table, "重复包引用 1 次"));
+        assertTrue(hasRow(table, "94.7%"));
+        // Columns of the comparison rows are right-aligned to common edges.
+        HudTable.Row header = table.row(indexOf(table, "数据流"));
+        HudTable.Row download = table.row(indexOf(table, "下载速率"));
+        assertEquals(4, download.columns());
+        assertEquals(header.x(3) + FONT.applyAsInt(header.cell(3)),
+                download.x(3) + FONT.applyAsInt(download.cell(3)));
+        assertTrue(hasRow(table, "977 KiB/s"));
+        assertTrue(hasRow(table, "48.8 KiB/s"));
+        assertTrue(hasRow(table, "1.82 MiB"));
+
+        model.cycleMode();
+        assertEquals(HudModel.Mode.COMPACT, model.mode());
+        model.update(stats, FONT, t0 + 2000);
+        assertTrue(hasRow(model.table(), "总带宽"));
+        assertTrue(hasRow(model.table(), "预计节省"));
+        assertFalse(hasRow(model.table(), "下载速率"));
+
+        model.cycleMode();
+        assertEquals(HudModel.Mode.OFF, model.mode());
+        model.update(stats, FONT, t0 + 3000);
+        assertEquals(0, model.table().size());
+        stats.finish();
+    }
+
+    @Test
+    void fallbackAndRawConnectionsExplainWhyNoSavingsAreShown() {
+        HudModel model = new HudModel();
+        model.cycleMode();
+
+        SessionStats raw = SessionStats.openRaw("TCP");
+        model.update(raw, FONT, raw.openedAt());
+        assertTrue(hasRow(model.table(), "原始透传"));
+        assertTrue(hasRow(model.table(), "未启用优化"));
+        raw.finish();
+
+        SessionStats stats = SessionStats.open("TCP");
+        stats.addBaselineRx(10_000);
+        stats.addWireRx(10_000);
+        model.update(stats, FONT, stats.openedAt());
+        assertTrue(hasRow(model.table(), "Ktubeel（TCP）"));
+        stats.markRawFallback();
+        model.update(stats, FONT, stats.openedAt() + 10);
+        assertTrue(hasRow(model.table(), "检测到加密"));
+        stats.finish();
+        model.update(stats, FONT, stats.openedAt() + 20);
+        assertTrue(hasRow(model.table(), "连接已断开"));
+    }
+}

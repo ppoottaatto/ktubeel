@@ -5,6 +5,8 @@
 	"client": [
 		"ConnectScreenAccess",
 		"ConnectScreenMixin",
+		"GuiMixin",
+		"KeyboardHandlerMixin",
 		"MinecraftTickMixin",
 		"ServerAddressMixin"
 	],

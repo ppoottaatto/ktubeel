@@ -16,6 +16,7 @@ import ktubeel.stream.Ktubeel;
 import ktubeel.stream.KtubeelSession;
 import ktubeel.stream.LinkTransport;
 import ktubeel.stream.PayloadCache;
+import ktubeel.stream.SessionStats;
 
 /**
  * Exposes a tunnel or a direct TCP target as a normal TCP listener on the
@@ -183,6 +184,12 @@ public final class LoopbackBridge implements Closeable {
         return client != null ? client.pathLabel() : "TCP";
     }
 
+    /** Label of the path in use, never null or blank. */
+    private String linkLabel() {
+        String label = pathLabel();
+        return label == null || label.isBlank() ? "Ktubeel" : label;
+    }
+
     /** True when this bridge auto-detects and can use the Ktubeel protocol. */
     public boolean isKtubeel() {
         return ktubeelCache != null;
@@ -223,13 +230,14 @@ public final class LoopbackBridge implements Closeable {
 
     private void handle(Socket socket) {
         LinkTransport transport = null;
+        String label = linkLabel();
         try {
             socket.setTcpNoDelay(true);
             transport = openTransport();
             failures.set(0);
             if (ktubeelCache != null && !legacyPeer()) {
                 try {
-                    runKtubeel(socket, transport);
+                    runKtubeel(socket, transport, label);
                     transport = null; // runKtubeel closed both
                     return;
                 } catch (KtubeelSession.NotKtubeelException notKtubeel) {
@@ -238,7 +246,12 @@ public final class LoopbackBridge implements Closeable {
                     transport = openTransport();
                 }
             }
-            pump(socket, transport);
+            SessionStats rawStats = SessionStats.openRaw(label);
+            try {
+                pump(socket, transport);
+            } finally {
+                rawStats.finish();
+            }
             transport = null; // pump closed both
         } catch (IOException e) {
             failures.incrementAndGet();
@@ -371,7 +384,7 @@ public final class LoopbackBridge implements Closeable {
      * client keeps using plain vanilla TCP, and everything on the peer side is
      * re-encoded by {@link KtubeelSession}.
      */
-    private void runKtubeel(Socket socket, LinkTransport transport) throws IOException {
+    private void runKtubeel(Socket socket, LinkTransport transport, String label) throws IOException {
         Runnable abort = () -> {
             closeQuietly(socket);
             transport.close();
@@ -379,7 +392,7 @@ public final class LoopbackBridge implements Closeable {
         try {
             KtubeelSession.run(socket.getInputStream(), socket.getOutputStream(),
                     transport, this::openTransport, ktubeelCache, abort, log,
-                    Ktubeel.HANDSHAKE_TIMEOUT_MS);
+                    Ktubeel.HANDSHAKE_TIMEOUT_MS, label);
             peerState = PEER_KTUBEEL;
             abort.run();
         } catch (KtubeelSession.NotKtubeelException e) {

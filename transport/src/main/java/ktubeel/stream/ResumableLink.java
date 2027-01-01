@@ -159,6 +159,13 @@ public final class ResumableLink {
         }
     }
 
+    /** True while the physical link is broken and a replacement is being negotiated. */
+    public boolean recovering() {
+        synchronized (lock) {
+            return recovering && !closed;
+        }
+    }
+
     /** Records that the consumer has fully decoded records up to position. */
     public void commitRead(long position) {
         synchronized (lock) {
