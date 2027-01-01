@@ -1,0 +1,368 @@
+package ktubeel
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+const (
+	// MagicHello starts a Ktubeel client hello on a freshly opened channel.
+	MagicHello = "KTUB"
+	// MagicAck starts the gateway's answer.
+	MagicAck = "KTBA"
+	// ProtocolVersion is the Ktubeel stream protocol version.
+	ProtocolVersion uint16 = 1
+
+	// MaxManifest bounds the number of cached-packet hashes a client may offer.
+	MaxManifest = 2048
+	// MinCachePacket and MaxCachePacket bound which clientbound packets enter
+	// the content-addressed cache (both peers apply the same rule).
+	MinCachePacket = 256
+	MaxCachePacket = 4 << 20
+	// SessionRingBytes is the deterministic per-session ring size in bytes.
+	SessionRingBytes = 8 << 20
+
+	// helloTimeout bounds how long the gateway waits for the first four bytes
+	// of a channel: "KTUB" means a Ktubeel client, anything else is treated as
+	// a legacy (Tuberl) transparent byte-stream client.
+	helloTimeout = 10 * time.Second
+	// switchTimeout bounds how long the gateway waits for the client's
+	// Encryption Response + raw switch records.
+	switchTimeout = 30 * time.Second
+)
+
+var (
+	errEncryptionRequest = errors.New("ktubeel: encryption requested")
+	errRawSwitch         = errors.New("ktubeel: client switched to raw")
+	errHelloTimeout      = errors.New("ktubeel: hello timeout")
+)
+
+// Stats summarises one optimized channel.
+type Stats struct {
+	BackendRaw   int64 // clientbound payload bytes received from the backend
+	ClientRaw    int64 // serverbound payload bytes received from the client
+	TunnelOut    int64 // wire bytes written to the client by the record layer
+	Refs         int64 // packets replaced by a cache reference
+	RefBytes     int64 // payload bytes those references stand for
+	RawPackets   int64
+	RefPackets   int64
+	RawPacketsOK int64
+}
+
+// Serve runs one Ktubeel channel between the tunnel stream and the local
+// Minecraft server connection.
+//
+// The first four bytes on the stream decide the protocol: "KTUB" selects the
+// optimized Ktubeel record layer; anything else is a legacy Tuberl client and
+// is bridged byte for byte, so ktubeeld also works with unmodified Tuberl
+// clients.
+func Serve(stream io.ReadWriteCloser, backend net.Conn, logf func(string, ...any)) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	defer func() {
+		stream.Close()
+		backend.Close()
+	}()
+
+	magic, err := readWithTimeout(stream, 4, helloTimeout)
+	if err != nil {
+		if errors.Is(err, errHelloTimeout) {
+			logf("no hello within %s; closing", helloTimeout)
+		}
+		return
+	}
+	if string(magic) != MagicHello {
+		logf("legacy raw client")
+		pipeBoth(stream, backend, magic)
+		return
+	}
+
+	version, flags, manifest, count, ok := readHello(stream)
+	if !ok {
+		return
+	}
+	_ = flags
+
+	if version != ProtocolVersion {
+		writeAck(stream, 1, 0, 1)
+		logf("unsupported ktubeel version %d", version)
+		return
+	}
+	if count > MaxManifest {
+		writeAck(stream, ProtocolVersion, 0, 2)
+		logf("manifest too large (%d entries)", count)
+		return
+	}
+	if err := writeAck(stream, ProtocolVersion, 1, 0); err != nil {
+		return
+	}
+
+	s := &serverSession{
+		stream:        stream,
+		backend:       backend,
+		logf:          logf,
+		manifest:      manifest,
+		ring:          NewSessionRing(SessionRingBytes),
+		framing:       NewFramingState(),
+		manifestCount: len(manifest),
+	}
+	s.serve()
+}
+
+type serverSession struct {
+	stream        io.ReadWriteCloser
+	backend       net.Conn
+	logf          func(string, ...any)
+	manifest      map[Hash]struct{}
+	manifestCount int
+	ring          *SessionRing
+	framing       *FramingState
+	stats         Stats
+}
+
+func readWithTimeout(r io.Reader, n int, timeout time.Duration) ([]byte, error) {
+	type result struct {
+		buf []byte
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		buf := make([]byte, n)
+		_, err := io.ReadFull(r, buf)
+		ch <- result{buf, err}
+	}()
+	select {
+	case res := <-ch:
+		return res.buf, res.err
+	case <-time.After(timeout):
+		return nil, errHelloTimeout
+	}
+}
+
+func readHello(stream io.Reader) (version uint16, flags uint32, manifest map[Hash]struct{}, count int, ok bool) {
+	var head [10]byte
+	if _, err := io.ReadFull(stream, head[:]); err != nil {
+		return 0, 0, nil, 0, false
+	}
+	version = binary.BigEndian.Uint16(head[0:2])
+	flags = binary.BigEndian.Uint32(head[2:6])
+	count = int(binary.BigEndian.Uint32(head[6:10]))
+	if count < 0 || count > MaxManifest {
+		return version, flags, map[Hash]struct{}{}, count, true
+	}
+	manifest = make(map[Hash]struct{}, count)
+	if count == 0 {
+		return version, flags, manifest, 0, true
+	}
+	raw := make([]byte, count*16)
+	if _, err := io.ReadFull(stream, raw); err != nil {
+		return 0, 0, nil, 0, false
+	}
+	for i := 0; i < count; i++ {
+		var h Hash
+		copy(h[:], raw[i*16:(i+1)*16])
+		manifest[h] = struct{}{}
+	}
+	return version, flags, manifest, count, true
+}
+
+func writeAck(w io.Writer, version uint16, flags uint32, status byte) error {
+	var ack [11]byte
+	copy(ack[0:4], MagicAck)
+	binary.BigEndian.PutUint16(ack[4:6], version)
+	binary.BigEndian.PutUint32(ack[6:10], flags)
+	ack[10] = status
+	_, err := w.Write(ack[:])
+	return err
+}
+
+func (s *serverSession) serve() {
+	writer := NewRecordWriter(s.stream)
+	reader := NewRecordReader(s.stream)
+
+	downCh := make(chan error, 1)
+	upCh := make(chan error, 1)
+	go func() { downCh <- s.downlink(writer) }()
+	go func() { upCh <- s.uplink(reader) }()
+
+	var first error
+	fromDown := false
+	select {
+	case first = <-downCh:
+		fromDown = true
+	case first = <-upCh:
+	}
+
+	// waitOther waits for the direction that did not deliver the first error.
+	waitOther := func(timeout time.Duration) (error, bool) {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		if fromDown {
+			select {
+			case err := <-upCh:
+				return err, true
+			case <-timer.C:
+				return nil, false
+			}
+		}
+		select {
+		case err := <-downCh:
+			return err, true
+		case <-timer.C:
+			return nil, false
+		}
+	}
+
+	if first == errEncryptionRequest || first == errRawSwitch {
+		second, ok := waitOther(switchTimeout)
+		if ok && ((first == errEncryptionRequest && second == errRawSwitch) ||
+			(first == errRawSwitch && second == errEncryptionRequest)) {
+			s.logf("switching to opaque raw passthrough (online-mode backend)")
+			s.logStats()
+			pipeBoth(s.stream, s.backend, nil)
+			return
+		}
+		if ok {
+			s.logf("raw switch rejected (first=%v second=%v)", first, second)
+		} else {
+			s.logf("raw switch timed out waiting for the other direction (first=%v)", first)
+		}
+		s.stream.Close()
+		s.backend.Close()
+		if !ok {
+			waitOther(2 * time.Second)
+		}
+		s.logStats()
+		return
+	}
+
+	s.logf("session ended: %v", first)
+
+	// Unblock the other direction and wait briefly for it to finish.
+	s.stream.Close()
+	s.backend.Close()
+	waitOther(2 * time.Second)
+	s.logStats()
+}
+
+func (s *serverSession) downlink(writer *RecordWriter) error {
+	for {
+		mode := s.framing.Mode()
+		payload, err := ReadFrame(s.backend, mode)
+		if err != nil {
+			return err
+		}
+		s.stats.BackendRaw += int64(len(payload))
+
+		// Update the framing state before the packet reaches the client: the
+		// client may answer a Set Compression with a compressed frame that the
+		// uplink goroutine could otherwise read under the old mode.
+		encryptionRequest := s.framing.ObserveClientbound(payload)
+
+		qualifying := s.framing.LoginDone() && len(payload) >= MinCachePacket && len(payload) <= MaxCachePacket
+		var h Hash
+		if qualifying {
+			h = HashPayload(payload)
+		}
+		if qualifying && s.isKnown(h) {
+			if err := writer.WriteRecord(BuildRef(h)); err != nil {
+				return err
+			}
+			s.stats.Refs++
+			s.stats.RefBytes += int64(len(payload))
+		} else {
+			if err := writer.WriteRecord(BuildRawPacket(payload)); err != nil {
+				return err
+			}
+			s.stats.RawPackets++
+			if qualifying {
+				s.ring.Add(h, len(payload))
+			}
+		}
+		s.stats.TunnelOut = writer.BytesWritten
+
+		if encryptionRequest {
+			return errEncryptionRequest
+		}
+	}
+}
+
+func (s *serverSession) uplink(reader *RecordReader) error {
+	for {
+		plain, err := reader.ReadRecord()
+		if err != nil {
+			return err
+		}
+		if len(plain) == 0 {
+			return errors.New("ktubeel: empty record")
+		}
+		switch plain[0] {
+		case RecordRawPacket:
+			if err := WriteFrame(s.backend, s.framing.Mode(), plain[1:]); err != nil {
+				return err
+			}
+			s.stats.ClientRaw += int64(len(plain) - 1)
+			s.stats.RawPacketsOK++
+		case RecordRef:
+			return errors.New("ktubeel: client sent a reference record")
+		case RecordRawSwitch:
+			return errRawSwitch
+		default:
+			return fmt.Errorf("ktubeel: unknown record type %d", plain[0])
+		}
+	}
+}
+
+func (s *serverSession) isKnown(h Hash) bool {
+	if _, ok := s.manifest[h]; ok {
+		return true
+	}
+	return s.ring.Has(h)
+}
+
+func (s *serverSession) logStats() {
+	saved := 0.0
+	if s.stats.BackendRaw > 0 {
+		saved = 100 * (1 - float64(s.stats.TunnelOut)/float64(s.stats.BackendRaw))
+	}
+	s.logf("stats raw_in=%d client_raw=%d tunnel_out=%d refs=%d ref_bytes=%d raw_packets=%d manifest=%d saved=%.1f%%",
+		s.stats.BackendRaw, s.stats.ClientRaw, s.stats.TunnelOut, s.stats.Refs, s.stats.RefBytes,
+		s.stats.RawPackets, s.manifestCount, saved)
+}
+
+// pipeBoth copies bytes verbatim in both directions and returns when either
+// side closes.  clientFirst, when non-nil, is replayed ahead of stream bytes in
+// the client to backend direction.
+func pipeBoth(stream io.ReadWriteCloser, backend net.Conn, clientFirst []byte) {
+	var once sync.Once
+	closeBoth := func() {
+		once.Do(func() {
+			stream.Close()
+			backend.Close()
+		})
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		var r io.Reader = stream
+		if len(clientFirst) > 0 {
+			r = io.MultiReader(bytes.NewReader(clientFirst), stream)
+		}
+		_, _ = io.Copy(backend, r)
+		closeBoth()
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(stream, backend)
+		closeBoth()
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
