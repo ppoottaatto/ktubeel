@@ -23,9 +23,12 @@ Ktubeel 是一个面向 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优�
   - 兼容旧客户端：通道首 4 字节不是 `KTUB` 的客户端按原有 Tuberl 协议逐字节透传，老玩家照常进服。
 - **两种新地址**：`kp2p:<密码>` 走 STUN + rendezvous（MQTT / ntfy）+ UDP 打洞；`kudp:主机:端口[#密码]` 直连。旧的 `p2p:` / `udp:` / `tcp:` 不受影响。
 - **自带传输层**：自实现 KCP 可靠流、每个数据报 AES-GCM 加密、密钥交换与 PSK 认证、IPv4/IPv6 双栈、`-proxy-protocol` 透传玩家地址。
-- **实测结果**（真实 Leaf 26.3 离线服，`network-compression-threshold=256`，配置阶段到进服初期的全部下行流量）：
-  - 首次登录：原始 2,404,563 B → 隧道 186,866 B，节省 **92.2%**；
-  - 带 `ktubeel-cache/` 的第二次登录：原始 2,739,923 B → 隧道 105,375 B，节省 **96.2%**，其中 181 个包（1,100,307 B）由引用替代。
+- **实测结果**（真实 Leaf 26.3 离线服、`network-compression-threshold=256`，直接对照原版线缆流量）：
+  - 原版对照（脚本化登录 + 配置 + 出生点 15 秒，共 305 帧）：解压后 payload 2,380,939 B，原版 TCP 线缆实际只发了 205,777 B（原版逐包 zlib 已把它压到 8.6%）；
+  - Ktubeel 首次进服（无缓存，manifest=0）：记录层输出 181,943 B，相比原版线缆流量节省约 12%（相对解压 payload 是 92.9%，但那个口径包含原版本来就会做的压缩，不代表真实带宽节省）；
+  - 带热缓存第二次进服（manifest=190）：记录层输出 17,257 B，196 个引用替代 2,310,220 B payload，相比原版线缆流量节省约 92%；
+  - 实际游戏实测（首次进服约 1 分 50 秒，会话内 628 个引用替代 8.49 MB payload）：记录层输出 1.46 MB，按原版约 8.6% 线缆/负载比估算，相对原版线缆流量节省约 35–45%；
+  - 以上 `tunnel_out` 均为记录层字节，不含 KCP/UDP/IP 开销；网关 `stats` 同时打印 `saved_payload`（相对解压 payload）与 `saved_wire`（相对原版线缆字节，上限估计）两种口径。
 - **工具链要求**：网关必须用 Go 1.27+ 编译（Go 1.25/1.26 的 `compress/flate` 在预置字典 + stored 块下会输出损坏数据，Go 1.27 已修复；旧工具链下网关会自动退化并打印 warning）。
 
 ## 快速开始
@@ -57,7 +60,7 @@ Ktubeel 是一个面向 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优�
 
 ### 确认优化生效
 
-- 网关 `-v` 日志每条会话结束打印 `stats raw_in=… client_raw=… tunnel_out=… refs=… ref_bytes=… manifest=… saved=…%`；第二次进服 `refs` 与 `saved` 会明显更高。
+- 网关 `-v` 日志每条会话结束打印 `stats raw_in=… backend_wire=… tunnel_out=… refs=… ref_bytes=… manifest=… saved_payload=…% saved_wire=…%`；`saved_wire` 才是相对原版线缆流量的节省上限估计，第二次进服 `refs` 与 `saved_wire` 会明显更高。
 - 客户端游戏目录出现 `ktubeel-cache/`（32 位十六进制哈希文件名）即缓存已生效；第二次连接的 `logs/latest.log` 中可见 `[ktubeel] ktubeel: session accepted, manifest=<非 0>`。
 
 ## 兼容性

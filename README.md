@@ -56,7 +56,7 @@ ktubeeld.exe -port 25565 -psk "换成随机串"
   `ktubeeld.exe -port 26100 -port-mc 26000 -psk "随机串"`；
 - UDP 必须能从公网（或对端）直达；`-psk` 用于 rendezvous 与 `p2p:`/`kp2p:` 客户端；
   匿名直连（无密码的 `udp:`/`kudp:`）默认可用，`-psk-only` 拒绝匿名；
-- `-v` 打印每条会话的统计（`stats raw_in=… tunnel_out=… refs=… saved=…%`）；
+- `-v` 打印每条会话的统计（`stats raw_in=… backend_wire=… tunnel_out=… refs=… saved_payload=…% saved_wire=…%`）；
 - 其它参数（`-stun`、`-rendezvous`、`-proxy-protocol`、`-port-tcp`、`-idle`、`-refresh`、
   `-check-psk`、`-log`）含义见 `ktubeeld -h` 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
@@ -83,12 +83,19 @@ ktubeeld.exe -port 25565 -psk "换成随机串"
 以 `-v` 运行 `ktubeeld`，玩家断线后（或 `-idle` 超时后）日志会出现类似：
 
 ```
-stats raw_in=98629 client_raw=301 tunnel_out=918 refs=2 ref_bytes=65536 raw_packets=6 manifest=0 saved=99.1%
+stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98 ref_bytes=164160 raw_packets=336 manifest=0 saved_payload=92.9% saved_wire=11.6%
 ```
 
-- `refs` / `ref_bytes`：被替换成引用的包数与对应原始字节数；
+- `raw_in`：服务器下发、**解压后**的包 payload 总字节。原版服务端对 ≥256 B 的包本来就会逐包
+  zlib 压缩，所以它比原版真实线缆流量大得多（实测约 8.6% 线缆/负载比）；
+- `backend_wire`：网关从 Minecraft 服务端 TCP 实际读到的线缆字节（原版压缩后，公平基线）；
+- `tunnel_out`：写入隧道的记录层字节（不含 KCP 重传、UDP/IP 头与加密 tag 开销）；
+- `refs` / `ref_bytes`：被替换成引用的包数与对应解压 payload 字节数；
 - `manifest`：客户端 Hello 里带来的磁盘缓存哈希数（回访玩家 > 0）；
-- `saved`：该连接 clientbound 方向的线缆字节节省比例。
+- `saved_payload = 1 - tunnel_out/raw_in`：记录层相对解压 payload 的压缩率，数字好看但**不是**
+  相对原版的带宽节省；
+- `saved_wire = 1 - tunnel_out/backend_wire`：相对原版直连线缆流量的节省上限（仍未扣 KCP/UDP
+  开销）。首次进服通常只有百分之十几到三四十，带热缓存的回访可以到 ~90%。
 
 ## Ktubeel 做了什么 / 没做什么
 

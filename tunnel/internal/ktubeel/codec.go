@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -129,6 +130,7 @@ type serverSession struct {
 	ring          *SessionRing
 	framing       *FramingState
 	stats         Stats
+	backendWire   atomic.Int64
 }
 
 func readWithTimeout(r io.Reader, n int, timeout time.Duration) ([]byte, error) {
@@ -256,10 +258,27 @@ func (s *serverSession) serve() {
 	s.logStats()
 }
 
+// wireReader counts the raw bytes read from the Minecraft server, i.e. the
+// vanilla-compressed TCP bytes, so the log can compare tunnel bytes against
+// what a direct vanilla connection would have carried on the wire.
+type wireReader struct {
+	r io.Reader
+	n *atomic.Int64
+}
+
+func (w *wireReader) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	if n > 0 {
+		w.n.Add(int64(n))
+	}
+	return n, err
+}
+
 func (s *serverSession) downlink(writer *RecordWriter) error {
+	backend := &wireReader{r: s.backend, n: &s.backendWire}
 	for {
 		mode := s.framing.Mode()
-		payload, err := ReadFrame(s.backend, mode)
+		payload, err := ReadFrame(backend, mode)
 		if err != nil {
 			return err
 		}
@@ -333,13 +352,18 @@ func (s *serverSession) isKnown(h Hash) bool {
 }
 
 func (s *serverSession) logStats() {
-	saved := 0.0
+	savedPayload := 0.0
 	if s.stats.BackendRaw > 0 {
-		saved = 100 * (1 - float64(s.stats.TunnelOut)/float64(s.stats.BackendRaw))
+		savedPayload = 100 * (1 - float64(s.stats.TunnelOut)/float64(s.stats.BackendRaw))
 	}
-	s.logf("stats raw_in=%d client_raw=%d tunnel_out=%d refs=%d ref_bytes=%d raw_packets=%d manifest=%d saved=%.1f%%",
-		s.stats.BackendRaw, s.stats.ClientRaw, s.stats.TunnelOut, s.stats.Refs, s.stats.RefBytes,
-		s.stats.RawPackets, s.manifestCount, saved)
+	savedWire := 0.0
+	backendWire := s.backendWire.Load()
+	if backendWire > 0 {
+		savedWire = 100 * (1 - float64(s.stats.TunnelOut)/float64(backendWire))
+	}
+	s.logf("stats raw_in=%d client_raw=%d backend_wire=%d tunnel_out=%d refs=%d ref_bytes=%d raw_packets=%d manifest=%d saved_payload=%.1f%% saved_wire=%.1f%%",
+		s.stats.BackendRaw, s.stats.ClientRaw, backendWire, s.stats.TunnelOut, s.stats.Refs, s.stats.RefBytes,
+		s.stats.RawPackets, s.manifestCount, savedPayload, savedWire)
 }
 
 // pipeBoth copies bytes verbatim in both directions and returns when either
