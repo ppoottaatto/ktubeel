@@ -262,16 +262,26 @@ class KtubeelSessionTest {
         gwOut.flush();
     }
 
-    /** Piped streams wiring a KtubeelSession between a fake gateway and a fake Minecraft client. */
+    /**
+     * Streams wiring a KtubeelSession between a fake gateway and a fake
+     * Minecraft client. A plain blocking byte pipe is used instead of
+     * {@link java.io.PipedInputStream}, whose thread-death bookkeeping breaks
+     * when the ack is read on a short-lived timeout helper thread.
+     */
     private static final class Harness implements AutoCloseable {
-        final PipedInputStream bridgeLocalIn;
-        final PipedOutputStream mcToBridge = new PipedOutputStream();
-        final PipedInputStream mcFromBridge;
-        final PipedOutputStream bridgeLocalOut = new PipedOutputStream();
-        final PipedInputStream bridgeTunnelIn;
-        final PipedOutputStream gwToBridge = new PipedOutputStream();
-        final PipedInputStream gwFromBridge;
-        final PipedOutputStream bridgeTunnelOut = new PipedOutputStream();
+        final BlockingPipe mcToBridgePipe = new BlockingPipe();
+        final BlockingPipe bridgeToMcPipe = new BlockingPipe();
+        final BlockingPipe gwToBridgePipe = new BlockingPipe();
+        final BlockingPipe bridgeToGwPipe = new BlockingPipe();
+
+        final OutputStream mcToBridge = mcToBridgePipe.output();
+        final InputStream mcFromBridge = bridgeToMcPipe.input();
+        final OutputStream gwToBridge = gwToBridgePipe.output();
+        final InputStream gwFromBridge = bridgeToGwPipe.input();
+        final InputStream bridgeLocalIn = mcToBridgePipe.input();
+        final OutputStream bridgeLocalOut = bridgeToMcPipe.output();
+        final InputStream bridgeTunnelIn = gwToBridgePipe.input();
+        final OutputStream bridgeTunnelOut = bridgeToGwPipe.output();
         final Thread sessionThread;
         volatile Throwable error;
 
@@ -280,10 +290,6 @@ class KtubeelSessionTest {
         }
 
         Harness(PayloadCache cache, long handshakeTimeoutMs) throws IOException {
-            bridgeLocalIn = new PipedInputStream(mcToBridge, 65536);
-            mcFromBridge = new PipedInputStream(bridgeLocalOut, 65536);
-            bridgeTunnelIn = new PipedInputStream(gwToBridge, 65536);
-            gwFromBridge = new PipedInputStream(bridgeTunnelOut, 65536);
             sessionThread = new Thread(() -> {
                 try {
                     KtubeelSession.run(bridgeLocalIn, bridgeLocalOut, bridgeTunnelIn, bridgeTunnelOut,
@@ -297,14 +303,10 @@ class KtubeelSessionTest {
         }
 
         void abort() {
-            closeQuietly(mcToBridge);
-            closeQuietly(bridgeLocalIn);
-            closeQuietly(bridgeLocalOut);
-            closeQuietly(mcFromBridge);
-            closeQuietly(gwToBridge);
-            closeQuietly(bridgeTunnelIn);
-            closeQuietly(bridgeTunnelOut);
-            closeQuietly(gwFromBridge);
+            mcToBridgePipe.close();
+            bridgeToMcPipe.close();
+            gwToBridgePipe.close();
+            bridgeToGwPipe.close();
         }
 
         void awaitSession() throws InterruptedException {
@@ -319,13 +321,98 @@ class KtubeelSessionTest {
         public void close() {
             abort();
         }
+    }
 
-        private static void closeQuietly(java.io.Closeable closeable) {
-            try {
-                closeable.close();
-            } catch (IOException ignored) {
-                // nothing to do
+    /** Simple thread-agnostic blocking byte pipe used by the test harness. */
+    private static final class BlockingPipe {
+        private final java.util.ArrayDeque<byte[]> chunks = new java.util.ArrayDeque<>();
+        private byte[] current;
+        private int currentPos;
+        private boolean closed;
+
+        synchronized void write(byte[] b, int off, int len) throws IOException {
+            if (len == 0) {
+                return;
             }
+            if (closed) {
+                throw new IOException("pipe closed");
+            }
+            chunks.add(Arrays.copyOfRange(b, off, off + len));
+            notifyAll();
+        }
+
+        synchronized int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) {
+                return 0;
+            }
+            while (current == null && chunks.isEmpty() && !closed) {
+                try {
+                    wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted", e);
+                }
+            }
+            if (current == null && chunks.isEmpty()) {
+                return -1;
+            }
+            if (current == null) {
+                current = chunks.poll();
+                currentPos = 0;
+            }
+            int n = Math.min(len, current.length - currentPos);
+            System.arraycopy(current, currentPos, b, off, n);
+            currentPos += n;
+            if (currentPos >= current.length) {
+                current = null;
+                currentPos = 0;
+            }
+            return n;
+        }
+
+        synchronized void close() {
+            closed = true;
+            notifyAll();
+        }
+
+        InputStream input() {
+            return new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    byte[] one = new byte[1];
+                    int n = BlockingPipe.this.read(one, 0, 1);
+                    return n < 0 ? -1 : one[0] & 0xff;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    return BlockingPipe.this.read(b, off, len);
+                }
+
+                @Override
+                public void close() {
+                    BlockingPipe.this.close();
+                }
+            };
+        }
+
+        OutputStream output() {
+            return new OutputStream() {
+                @Override
+                public void write(int b) throws IOException {
+                    BlockingPipe.this.write(new byte[]{(byte) b}, 0, 1);
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    BlockingPipe.this.write(b, off, len);
+                }
+
+                @Override
+                public void close() {
+                    BlockingPipe.this.close();
+                }
+            };
         }
     }
 }
