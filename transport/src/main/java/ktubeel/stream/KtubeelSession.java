@@ -191,46 +191,56 @@ public final class KtubeelSession {
                                    LinkTransport tunnel, LinkTransport.Opener reopen,
                                    PayloadCache cache, Runnable onAbort, Consumer<String> log,
                                    long handshakeTimeoutMs, SessionStats stats) throws IOException {
-        BufferedInputStream local = new BufferedInputStream(
-                new LocalCountingInput(localIn, stats), 65536);
-        KtubeelSession probe = new KtubeelSession(local, localOut, tunnel.in(), tunnel.out(),
-                null, cache, onAbort, log, stats, false);
-        boolean batch;
-        ResumableLink link;
-        if (reopen != null) {
-            Handshake hs = probe.handshake(handshakeTimeoutMs, true);
-            batch = hs.batch;
-            if (hs.token != null) {
-                link = ResumableLink.client(hs.token, tunnel, reopen, probe.log);
-                stats.attachLink(link);
+        // Pin the advertised manifest for the whole session: the gateway keeps
+        // treating those hashes as known, so cache eviction must not remove
+        // them while this connection is alive.
+        List<String> manifest = cache == null ? List.of() : cache.manifestAndPin(Ktubeel.MAX_MANIFEST);
+        try {
+            BufferedInputStream local = new BufferedInputStream(
+                    new LocalCountingInput(localIn, stats), 65536);
+            KtubeelSession probe = new KtubeelSession(local, localOut, tunnel.in(), tunnel.out(),
+                    null, cache, onAbort, log, stats, false);
+            boolean batch;
+            ResumableLink link;
+            if (reopen != null) {
+                Handshake hs = probe.handshake(handshakeTimeoutMs, true, manifest);
+                batch = hs.batch;
+                if (hs.token != null) {
+                    link = ResumableLink.client(hs.token, tunnel, reopen, probe.log);
+                    stats.attachLink(link);
+                } else {
+                    // gateway does not support resume: keep using the transport streams
+                    link = null;
+                }
             } else {
-                // gateway does not support resume: keep using the transport streams
+                Handshake hs = probe.handshake(handshakeTimeoutMs, false, manifest);
+                batch = hs.batch;
                 link = null;
             }
-        } else {
-            Handshake hs = probe.handshake(handshakeTimeoutMs, false);
-            batch = hs.batch;
-            link = null;
-        }
-        InputStream trackedIn;
-        OutputStream trackedOut;
-        if (link != null) {
-            trackedIn = new CountingInput(link.input(), stats);
-            trackedOut = new CountingOutput(link.output(), stats);
-        } else {
-            trackedIn = new CountingInput(tunnel.in(), stats);
-            trackedOut = new CountingOutput(tunnel.out(), stats);
-        }
-        probe = new KtubeelSession(local, localOut, trackedIn, trackedOut,
-                link, cache, onAbort, log, stats, batch);
-        try {
-            probe.serve();
-        } finally {
+            InputStream trackedIn;
+            OutputStream trackedOut;
             if (link != null) {
-                link.closeNow();
+                trackedIn = new CountingInput(link.input(), stats);
+                trackedOut = new CountingOutput(link.output(), stats);
             } else {
-                closeQuietly(tunnel.in());
-                closeQuietly(tunnel.out());
+                trackedIn = new CountingInput(tunnel.in(), stats);
+                trackedOut = new CountingOutput(tunnel.out(), stats);
+            }
+            probe = new KtubeelSession(local, localOut, trackedIn, trackedOut,
+                    link, cache, onAbort, log, stats, batch);
+            try {
+                probe.serve();
+            } finally {
+                if (link != null) {
+                    link.closeNow();
+                } else {
+                    closeQuietly(tunnel.in());
+                    closeQuietly(tunnel.out());
+                }
+            }
+        } finally {
+            if (cache != null) {
+                cache.unpin(manifest);
             }
         }
     }
@@ -318,8 +328,8 @@ public final class KtubeelSession {
      *
      * @return the granted resume token (or null) and whether batching is on
      */
-    private Handshake handshake(long timeoutMs, boolean requestResume) throws IOException {
-        List<String> manifest = cache == null ? List.of() : cache.manifest(Ktubeel.MAX_MANIFEST);
+    private Handshake handshake(long timeoutMs, boolean requestResume, List<String> manifest)
+            throws IOException {
         byte[] hello = new byte[4 + 10 + manifest.size() * 16];
         int p = 0;
         System.arraycopy(Ktubeel.MAGIC_HELLO, 0, hello, p, 4);
@@ -580,7 +590,7 @@ public final class KtubeelSession {
                 if (vanillaWire < 0) {
                     throw new IOException("ktubeel: invalid server stats value");
                 }
-                stats.setServerVanillaRx(vanillaWire);
+                stats.recordServerStats(vanillaWire);
             } else if (type == (Ktubeel.RECORD_BYE & 0xff)) {
                 // The gateway closed the Minecraft connection cleanly.
                 return;

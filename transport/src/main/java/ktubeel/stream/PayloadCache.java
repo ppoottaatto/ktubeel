@@ -30,6 +30,8 @@ public final class PayloadCache {
     private final long maxBytes;
     private final Map<String, Long> sizes = new HashMap<>();
     private final Map<String, Long> mtimes = new HashMap<>();
+    /** Entries advertised in a live session's hello: never evicted while pinned. */
+    private final Map<String, Integer> pins = new HashMap<>();
 
     public PayloadCache(Path dir, long maxBytes) {
         this.dir = dir;
@@ -81,6 +83,41 @@ public final class PayloadCache {
             return new ArrayList<>(out.subList(0, limit));
         }
         return out;
+    }
+
+    /**
+     * Builds the hello manifest and pins those entries so eviction cannot
+     * remove a payload while a gateway may still reference it. The caller must
+     * call {@link #unpin(List)} when the session ends.
+     */
+    public synchronized List<String> manifestAndPin(int limit) {
+        List<String> out = manifest(limit);
+        for (String hash : out) {
+            if (sizes.containsKey(hash)) {
+                pins.merge(hash, 1, Integer::sum);
+            }
+        }
+        return out;
+    }
+
+    /** Releases the pins taken by {@link #manifestAndPin(int)}. */
+    public synchronized void unpin(List<String> hashes) {
+        boolean changed = false;
+        for (String hash : hashes) {
+            Integer count = pins.get(hash);
+            if (count == null) {
+                continue;
+            }
+            if (count <= 1) {
+                pins.remove(hash);
+                changed = true;
+            } else {
+                pins.put(hash, count - 1);
+            }
+        }
+        if (changed) {
+            evict();
+        }
     }
 
     /** Number of payloads currently cached. */
@@ -161,6 +198,10 @@ public final class PayloadCache {
         for (String hash : byAge) {
             if (total <= target) {
                 break;
+            }
+            if (pins.getOrDefault(hash, 0) > 0) {
+                // Advertised to a gateway in this session: must stay readable.
+                continue;
             }
             Long size = sizes.remove(hash);
             mtimes.remove(hash);

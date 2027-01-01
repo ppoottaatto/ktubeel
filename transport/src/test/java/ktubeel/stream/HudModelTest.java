@@ -72,16 +72,16 @@ class HudModelTest {
         model.cycleMode();
         assertEquals(HudModel.Mode.DETAILED, model.mode());
 
-        stats.setServerVanillaRx(1_000_000);
         stats.addWireRx(50_000);
+        stats.recordServerStats(1_000_000);
         stats.addVanillaTx(5_000);
         stats.addWireTx(3_000);
         stats.addReference(4_096);
         model.update(stats, FONT, t0);
         assertTrue(model.table().width() > 0);
 
-        stats.setServerVanillaRx(2_000_000);
         stats.addWireRx(50_000);
+        stats.recordServerStats(2_000_000);
         stats.addVanillaTx(5_000);
         stats.addWireTx(3_000);
         model.update(stats, FONT, t0 + 1000);
@@ -139,10 +139,46 @@ class HudModelTest {
         assertTrue(hasRow(model.table(), "600 B/s"));
         assertTrue(hasRow(model.table(), "-20.0%"));
 
-        stats.setServerVanillaRx(1_000_000);
+        stats.recordServerStats(1_000_000);
         model.update(stats, FONT, t0 + 1010);
         assertFalse(hasRow(model.table(), "等待网关上报"));
         assertTrue(hasRow(model.table(), "预计节省"));
+        stats.finish();
+    }
+
+
+    private static String cell(HudTable table, String rowFragment, int column) {
+        return table.row(indexOf(table, rowFragment)).cell(column);
+    }
+
+    @Test
+    void downloadBaselineAndMeasuredBytesStayPairedDuringBursts() {
+        HudModel model = new HudModel();
+        model.cycleMode();
+        SessionStats stats = SessionStats.open("UDP");
+        long t0 = stats.openedAt();
+        stats.addWireRx(100_000);
+        stats.recordServerStats(200_000);
+        model.update(stats, FONT, t0);
+
+        stats.addWireRx(50_000);
+        stats.recordServerStats(1_200_000);
+        model.update(stats, FONT, t0 + 1000);
+        assertEquals("95.0%", cell(model.table(), "下载速率", 3));
+
+        // A burst of wire bytes arrives before the next gateway stats report.
+        stats.addWireRx(5_000_000);
+        model.update(stats, FONT, t0 + 2000);
+        // Both download columns still refer to the same stats snapshot, so the
+        // burst cannot make the rate row look like negative savings.
+        assertEquals("95.0%", cell(model.table(), "下载速率", 3));
+
+        stats.recordServerStats(7_200_000);
+        // Not 7.2M: only 6.5M of gateway baseline is matched by paired wire,
+        // so keep numbers coherent for the next sample.
+        stats.addWireRx(0);
+        model.update(stats, FONT, t0 + 3000);
+        assertFalse(cell(model.table(), "下载速率", 3).startsWith("-"));
         stats.finish();
     }
 
@@ -158,8 +194,8 @@ class HudModelTest {
         raw.finish();
 
         SessionStats stats = SessionStats.open("TCP");
-        stats.setServerVanillaRx(10_000);
         stats.addWireRx(10_000);
+        stats.recordServerStats(10_000);
         model.update(stats, FONT, stats.openedAt());
         assertTrue(hasRow(model.table(), "Ktubeel（TCP）"));
         stats.markRawFallback();

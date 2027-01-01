@@ -27,10 +27,19 @@ public final class SessionStats {
     private final boolean ktubeel;
     private final long openedAt = System.currentTimeMillis();
 
+    /**
+     * Download baseline and the matching record-layer bytes, captured together
+     * when a gateway stats record arrives. Keeping the pair makes the two
+     * download columns cover exactly the same packets, so a burst of chunk
+     * packets cannot look like negative savings just because one counter
+     * updated a moment earlier.
+     */
+    private record RxPair(long vanilla, long wire) {
+    }
+
     /** Cumulative vanilla bytes read from the local Minecraft socket (upload baseline). */
     private final AtomicLong vanillaTx = new AtomicLong();
-    /** Gateway reported cumulative vanilla bytes read from the server; -1 until known. */
-    private final AtomicLong serverVanillaRx = new AtomicLong(-1);
+    private final AtomicReference<RxPair> serverRx = new AtomicReference<>();
     private final AtomicLong wireRx = new AtomicLong();
     private final AtomicLong wireTx = new AtomicLong();
     private final AtomicLong references = new AtomicLong();
@@ -83,16 +92,19 @@ public final class SessionStats {
         }
     }
 
-    /** Records the gateway's cumulative vanilla download byte count. */
-    public void setServerVanillaRx(long n) {
+    /**
+     * Records the gateway's cumulative vanilla download byte count together
+     * with the record-layer bytes read up to that same point in the stream.
+     */
+    public void recordServerStats(long n) {
         if (n >= 0) {
-            serverVanillaRx.set(n);
+            serverRx.set(new RxPair(n, wireRx.get()));
         }
     }
 
     /** True once the gateway reported its vanilla download byte count. */
     public boolean hasServerStats() {
-        return serverVanillaRx.get() >= 0;
+        return serverRx.get() != null;
     }
 
     public void addWireRx(long n) {
@@ -149,8 +161,14 @@ public final class SessionStats {
 
     /** Vanilla download bytes reported by the gateway, or 0 before the first report. */
     public long vanillaRx() {
-        long value = serverVanillaRx.get();
-        return value < 0 ? 0 : value;
+        RxPair pair = serverRx.get();
+        return pair == null ? 0 : pair.vanilla();
+    }
+
+    /** Record-layer download bytes paired with the last gateway stats report. */
+    public long serverWireRx() {
+        RxPair pair = serverRx.get();
+        return pair == null ? 0 : pair.wire();
     }
 
     /** Vanilla upload bytes read from the local Minecraft socket. */

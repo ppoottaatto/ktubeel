@@ -81,9 +81,13 @@ public final class HudModel {
             nextSample = nowMillis + 1000L;
             if (haveRx) {
                 baseRx.sample(nowMillis, stats.vanillaRx());
+                wireRx.sample(nowMillis, stats.serverWireRx());
+            } else {
+                // No gateway baseline (old gateway): still show the measured
+                // download bytes until the first stats record arrives.
+                wireRx.sample(nowMillis, stats.wireRx());
             }
             baseTx.sample(nowMillis, stats.vanillaTx());
-            wireRx.sample(nowMillis, stats.wireRx());
             wireTx.sample(nowMillis, stats.wireTx());
         }
         lastRecovering = recovering;
@@ -131,7 +135,7 @@ public final class HudModel {
         double wireTxRate = wireTx.rate();
         long baseRxBytes = haveRx ? stats.vanillaRx() : 0;
         long baseTxBytes = stats.vanillaTx();
-        long wireRxBytes = stats.wireRx();
+        long wireRxBytes = haveRx ? stats.serverWireRx() : stats.wireRx();
         long wireTxBytes = stats.wireTx();
         double baseRate = haveRx ? baseRxRate + baseTxRate : 0;
         double wireRate = wireRxRate + wireTxRate;
