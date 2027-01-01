@@ -167,11 +167,11 @@ func TestGatewayBatchesSmallClientboundPacketsWhenNegotiated(t *testing.T) {
 	mode := FrameMode{Compression: false}
 	first := []byte{0x11, 1, 2, 3}
 	second := []byte{0x22, 4, 5, 6, 7}
-	if _, err := backendSrv.Write(frameBytes(t, mode, first)); err != nil {
-		t.Fatalf("write first frame: %v", err)
-	}
-	if _, err := backendSrv.Write(frameBytes(t, mode, second)); err != nil {
-		t.Fatalf("write second frame: %v", err)
+	// Deliver both frames in one TCP-like burst so they are already buffered
+	// when the first one is processed; an isolated frame is sent immediately.
+	burst := append(frameBytes(t, mode, first), frameBytes(t, mode, second)...)
+	if _, err := backendSrv.Write(burst); err != nil {
+		t.Fatalf("write frame burst: %v", err)
 	}
 
 	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))

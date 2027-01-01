@@ -698,6 +698,14 @@ public final class KtubeelSession {
                     flushLocked();
                     return;
                 }
+                // Batch only packets that are already queued behind this one.
+                // If nothing else is waiting in the local socket, flushing now
+                // keeps interactive latency at zero; a lone packet otherwise
+                // sat behind a timer for up to BATCH_DELAY_MS.
+                if (localIn.available() <= 0) {
+                    flushLocked();
+                    return;
+                }
                 if (timer == null) {
                     timer = BATCH_SCHEDULER.schedule(this::onTimer,
                             Ktubeel.BATCH_DELAY_MS, TimeUnit.MILLISECONDS);

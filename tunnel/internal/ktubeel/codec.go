@@ -1,6 +1,7 @@
 package ktubeel
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -480,7 +481,10 @@ func (w *wireReader) Read(p []byte) (int, error) {
 }
 
 func (s *serverSession) downlink(writer *RecordWriter, bw *batchWriter) error {
-	backend := &wireReader{r: s.backend, n: &s.backendWire}
+	// Buffer reads so we can tell whether another packet is already queued in
+	// the backend socket; bytes are counted when consumed, not when prefetched.
+	buffered := bufio.NewReaderSize(s.backend, 64<<10)
+	backend := &wireReader{r: buffered, n: &s.backendWire}
 	writeRaw := func(payload []byte) error {
 		if bw != nil {
 			return bw.addRaw(payload)
@@ -551,6 +555,13 @@ func (s *serverSession) downlink(writer *RecordWriter, bw *batchWriter) error {
 				return err
 			}
 			lastStats = time.Now()
+		}
+		if bw != nil && buffered.Buffered() == 0 {
+			// Nothing else is queued behind this packet: flush now instead of
+			// letting an interactive request sit behind the batch timer.
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 		s.stats.TunnelOut = writer.BytesWritten
 
