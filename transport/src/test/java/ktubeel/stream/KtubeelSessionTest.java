@@ -216,7 +216,22 @@ class KtubeelSessionTest {
             gwOut.flush();
             h.awaitSession();
             assertNotNull(h.error, "session must fail when the gateway does not answer KTBA");
+            assertTrue(h.error instanceof KtubeelSession.NotKtubeelException, h.error.toString());
             assertTrue(String.valueOf(h.error.getMessage()).contains("Ktubeel hello"), h.error.toString());
+        }
+    }
+
+    @Test
+    void handshakeTimesOutWhenTheGatewayIsSilent() throws Exception {
+        try (Harness h = new Harness(null, 200)) {
+            // Consume the hello so the probe is known to have been sent.
+            readHello(new BufferedInputStream(h.gwFromBridge, 65536));
+            long started = System.nanoTime();
+            h.awaitSession();
+            long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+            assertNotNull(h.error, "a silent gateway must fail the handshake");
+            assertTrue(h.error instanceof KtubeelSession.NotKtubeelException, h.error.toString());
+            assertTrue(elapsedMs < 3000, "handshake timeout took " + elapsedMs + " ms");
         }
     }
 
@@ -261,6 +276,10 @@ class KtubeelSessionTest {
         volatile Throwable error;
 
         Harness(PayloadCache cache) throws IOException {
+            this(cache, Ktubeel.HANDSHAKE_TIMEOUT_MS);
+        }
+
+        Harness(PayloadCache cache, long handshakeTimeoutMs) throws IOException {
             bridgeLocalIn = new PipedInputStream(mcToBridge, 65536);
             mcFromBridge = new PipedInputStream(bridgeLocalOut, 65536);
             bridgeTunnelIn = new PipedInputStream(gwToBridge, 65536);
@@ -268,7 +287,7 @@ class KtubeelSessionTest {
             sessionThread = new Thread(() -> {
                 try {
                     KtubeelSession.run(bridgeLocalIn, bridgeLocalOut, bridgeTunnelIn, bridgeTunnelOut,
-                            cache, this::abort, null);
+                            cache, this::abort, null, handshakeTimeoutMs);
                 } catch (Throwable t) {
                     error = t;
                 }

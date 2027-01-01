@@ -68,35 +68,32 @@ class AddressesTest {
     }
 
     @Test
-    void recognisesKtubeelAddresses() {
-        assertTrue(Addresses.isKP2p("kp2p"));
-        assertTrue(Addresses.isKP2p("KP2P:secret"));
-        assertFalse(Addresses.isKP2p("kp2p:"));
-        assertFalse(Addresses.isKP2p("p2p:secret"));
-        assertTrue(Addresses.isKUdp("kudp:203.0.113.7:25565"));
-        assertTrue(Addresses.isKUdp("KUDP:[::1]:25565#secret"));
-        assertFalse(Addresses.isKUdp("kudp:"));
-        assertFalse(Addresses.isKUdp("udp:203.0.113.7:25565"));
-        assertTrue(Addresses.isKtubeel("kp2p:secret"));
-        assertTrue(Addresses.isKtubeel("kudp:203.0.113.7:25565"));
-        assertFalse(Addresses.isKtubeel("p2p:secret"));
-        assertFalse(Addresses.isKtubeel("udp:203.0.113.7:25565"));
-        assertTrue(Addresses.isVirtual("kp2p:secret"));
-        assertTrue(Addresses.isVirtual("kudp:203.0.113.7:25565"));
-        assertEquals("secret", Addresses.pskFromP2p("kp2p:secret", "fallback"));
+    void recognisesTcpAddresses() {
+        assertTrue(Addresses.isTcp("tcp:secret"));
+        assertTrue(Addresses.isTcp("TCP:secret"));
+        assertTrue(Addresses.isTcp("  tcp:secret  "));
+        assertFalse(Addresses.isTcp("tcp:"));
+        assertFalse(Addresses.isTcp("tcp"));
+        assertFalse(Addresses.isTcp("udp:203.0.113.7:25565"));
+        assertEquals("secret", Addresses.tcpSecret("tcp:secret"));
+        assertEquals("", Addresses.tcpSecret("udp:secret"));
     }
 
     @Test
-    void parsesKtubeelUdpTargetsAndSecrets() {
-        InetSocketAddress target = Addresses.udpTarget("kudp:203.0.113.9:25566#topsecret");
-        assertNotNull(target);
-        assertEquals(25566, target.getPort());
-        assertEquals("203.0.113.9", target.getAddress().getHostAddress());
-        assertEquals("topsecret", Addresses.udpSecret("kudp:203.0.113.9:25566#topsecret"));
-        InetSocketAddress v6 = Addresses.udpTarget("kudp:[2408:8215:3c1b:2331::1]:25565");
-        assertNotNull(v6);
-        assertEquals(25565, v6.getPort());
-        assertNull(Addresses.udpTarget("kudp:203.0.113.9"));
+    void noKtubeelSpecificPrefixesExist() {
+        // Optimization is negotiated automatically on every connection, so the
+        // old kp2p:/kudp: prefixes must not be treated as addresses any more.
+        for (String raw : new String[]{"kp2p:secret", "kudp:203.0.113.7:25565"}) {
+            assertFalse(Addresses.isP2p(raw));
+            assertFalse(Addresses.isUdp(raw));
+            assertFalse(Addresses.isTcp(raw));
+            assertFalse(Addresses.isVirtual(raw));
+            assertNull(Addresses.udpTarget(raw));
+        }
+        assertTrue(Addresses.isVirtual("p2p:secret"));
+        assertTrue(Addresses.isVirtual("udp:203.0.113.7:25565"));
+        assertTrue(Addresses.isVirtual("tcp:secret"));
+        assertFalse(Addresses.isVirtual("mc.example.com"));
     }
 
     @Test

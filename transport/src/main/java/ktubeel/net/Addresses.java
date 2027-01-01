@@ -9,12 +9,15 @@ import java.net.InetSocketAddress;
  * <pre>
  *   p2p[:secret]              rendezvous + hole punching (the default entry)
  *   udp:host:port[#secret]    direct UDP, no rendezvous, no waiting for a punch
- *   kp2p[:secret]             like p2p, but speaks the Ktubeel protocol to a
- *                             Ktubeel gateway (ktubeeld)
- *   kudp:host:port[#secret]   like udp, but speaks the Ktubeel protocol
+ *   tcp:[secret]              ask the rendezvous for the server's public IPv6
+ *                             address and connect to it with plain TCP
  * </pre>
  *
- * <p>Both prefixes are case insensitive. The UDP form accepts IPv6 literals in
+ * <p>None of them selects the Ktubeel protocol: every connection tries the
+ * Ktubeel greeting first and falls back to opaque byte passthrough when the
+ * peer does not answer it.</p>
+ *
+ * <p>All prefixes are case insensitive. The UDP form accepts IPv6 literals in
  * brackets, e.g. {@code udp:[2408:8215::1]:25565}. The optional {@code #secret}
  * suffix overrides the shared secret for that one address, which is what makes
  * a stored entry self contained.</p>
@@ -27,14 +30,9 @@ public final class Addresses {
     /** Port reported while no tunnel is up: nothing listens there, so a ping fails fast. */
     public static final int UNREACHABLE_PORT = 1;
 
-    /** Host part of the Ktubeel rendezvous address. */
-    public static final String K_HOST = "kp2p";
-
     private static final String P2P_PREFIX = HOST + ":";
     private static final String UDP_PREFIX = "udp:";
     private static final String TCP_PREFIX = "tcp:";
-    private static final String KP2P_PREFIX = K_HOST + ":";
-    private static final String KUDP_PREFIX = "kudp:";
 
     private Addresses() {
     }
@@ -83,37 +81,9 @@ public final class Addresses {
         return raw.trim().substring(TCP_PREFIX.length()).trim();
     }
 
-    /** True for "kp2p", "KP2P", "kp2p:secret": a rendezvous Ktubeel address. */
-    public static boolean isKP2p(String raw) {
-        if (raw == null) {
-            return false;
-        }
-        String value = raw.trim();
-        if (value.equalsIgnoreCase(K_HOST)) {
-            return true;
-        }
-        return value.length() > KP2P_PREFIX.length()
-                && value.regionMatches(true, 0, KP2P_PREFIX, 0, KP2P_PREFIX.length());
-    }
-
-    /** True for "kudp:host:port[#secret]": a direct Ktubeel address. */
-    public static boolean isKUdp(String raw) {
-        if (raw == null) {
-            return false;
-        }
-        String value = raw.trim();
-        return value.length() > KUDP_PREFIX.length()
-                && value.regionMatches(true, 0, KUDP_PREFIX, 0, KUDP_PREFIX.length());
-    }
-
-    /** True for any address that asks for the Ktubeel stream protocol. */
-    public static boolean isKtubeel(String raw) {
-        return isKP2p(raw) || isKUdp(raw);
-    }
-
     /** True for any address the mod intercepts. */
     public static boolean isVirtual(String raw) {
-        return isP2p(raw) || isUdp(raw) || isTcp(raw) || isKP2p(raw) || isKUdp(raw);
+        return isP2p(raw) || isUdp(raw) || isTcp(raw);
     }
 
     /** Secret carried by a p2p address, or fallback. */
@@ -139,8 +109,6 @@ public final class Addresses {
         String body;
         if (isUdp(raw)) {
             body = raw.trim().substring(UDP_PREFIX.length());
-        } else if (isKUdp(raw)) {
-            body = raw.trim().substring(KUDP_PREFIX.length());
         } else {
             return null;
         }

@@ -19,6 +19,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import ktubeel.mod.P2pEndpoint;
+import ktubeel.net.Addresses;
 
 /**
  * Replaces the actual socket connect of the vanilla connecting screen.
@@ -27,6 +28,11 @@ import ktubeel.mod.P2pEndpoint;
  * report environment) already happened by the time {@code connect} is called;
  * only the address the connection is made to is changed to the local bridge.
  * Failures use vanilla's own screen and wording.</p>
+ *
+ * <p>Plain {@code host:port} addresses go through a loopback TCP bridge too, so
+ * the bridge can auto-detect a Ktubeel gateway on the other side and fall back
+ * to plain TCP passthrough otherwise. Singleplayer (the integrated server) is
+ * never bridged.</p>
  *
  * <p>For a p2p entry the title of that screen also names the path that was
  * chosen, for example {@code 正在连接至服务器… (IPv4 P2P)}. Only the title is
@@ -71,16 +77,15 @@ public class ConnectScreenMixin {
             connectTcp(screen, access, minecraft, raw, serverData, transferState);
             return;
         }
-        if (P2pEndpoint.isUdpAddress(raw) || P2pEndpoint.isKUdpAddress(raw)) {
+        if (P2pEndpoint.isUdpAddress(raw)) {
             connectDirect(screen, access, minecraft, raw, serverData, transferState);
             return;
         }
-        if (!P2pEndpoint.isP2pAddress(raw) && !P2pEndpoint.isKP2pAddress(raw)
-                && !P2pEndpoint.isP2pHost(address.getHost())) {
-            access.mcP2p$invokeConnect(minecraft, address, serverData, transferState);
+        if (P2pEndpoint.isP2pAddress(raw) || P2pEndpoint.isP2pHost(address.getHost())) {
+            connectRendezvous(screen, access, minecraft, raw, serverData, transferState);
             return;
         }
-        connectRendezvous(screen, access, minecraft, raw, serverData, transferState);
+        connectPlain(screen, access, minecraft, address, serverData, transferState);
     }
 
     private static void connectRendezvous(ConnectScreen screen, ConnectScreenAccess access, Minecraft minecraft,
@@ -91,8 +96,7 @@ public class ConnectScreenMixin {
                     new java.io.IOException("no p2p secret configured"));
             return;
         }
-        boolean ktubeel = P2pEndpoint.isKP2pAddress(raw);
-        P2pEndpoint.establish(psk, ktubeel).whenComplete((bridge, error) -> minecraft.execute(() -> {
+        P2pEndpoint.establish(psk).whenComplete((bridge, error) -> minecraft.execute(() -> {
             if (minecraft.gui.screen() != screen) {
                 return; // cancelled while punching
             }
@@ -109,8 +113,9 @@ public class ConnectScreenMixin {
 
     /**
      * {@code tcp:<secret>}: ask the rendezvous for the server's public IPv6 and
-     * hand that real address to vanilla, so the connection is a plain TCP one
-     * with no tunnel, no bridge and no extra encryption.
+     * route the connection through a loopback TCP bridge to that address. The
+     * bridge auto-detects a Ktubeel gateway on the other side; a plain server
+     * just gets ordinary TCP passthrough.
      */
     private static void connectTcp(ConnectScreen screen, ConnectScreenAccess access, Minecraft minecraft,
                                    String raw, ServerData serverData, TransferState transferState) {
@@ -123,11 +128,17 @@ public class ConnectScreenMixin {
                 failLikeVanilla(access, minecraft, unwrap(error));
                 return;
             }
-            P2pEndpoint.setConnectingLabel(screen, "IPv6 Direct");
+            int bridgePort = P2pEndpoint.tcpPort(target.getHostString(), target.getPort());
+            if (bridgePort == Addresses.UNREACHABLE_PORT) {
+                failLikeVanilla(access, minecraft, new java.io.IOException("cannot open a TCP bridge"));
+                return;
+            }
+            P2pEndpoint.setConnectingLabel(screen, "IPv6 TCP");
             access.mcP2p$invokeConnect(minecraft,
-                    new ServerAddress(target.getHostString(), target.getPort()), serverData, transferState);
+                    new ServerAddress("127.0.0.1", bridgePort), serverData, transferState);
         }));
     }
+
     private static void connectDirect(ConnectScreen screen, ConnectScreenAccess access, Minecraft minecraft,
                                       String raw, ServerData serverData, TransferState transferState) {
         InetSocketAddress target = P2pEndpoint.udpTarget(raw);
@@ -136,8 +147,7 @@ public class ConnectScreenMixin {
             return;
         }
         String secret = P2pEndpoint.udpSecret(raw);
-        boolean ktubeel = P2pEndpoint.isKUdpAddress(raw);
-        P2pEndpoint.establishDirect(target, secret, ktubeel).whenComplete((bridge, error) -> minecraft.execute(() -> {
+        P2pEndpoint.establishDirect(target, secret).whenComplete((bridge, error) -> minecraft.execute(() -> {
             if (minecraft.gui.screen() != screen) {
                 return;
             }
@@ -151,6 +161,25 @@ public class ConnectScreenMixin {
             access.mcP2p$invokeConnect(minecraft,
                     new ServerAddress("127.0.0.1", bridge.port()), serverData, transferState);
         }));
+    }
+
+    /**
+     * Vanilla direct connect: route through a loopback TCP bridge so a Ktubeel
+     * gateway listening on that TCP endpoint is detected and used
+     * automatically. Any other server gets transparent TCP passthrough; the
+     * integrated (singleplayer) server is left alone.
+     */
+    private static void connectPlain(ConnectScreen screen, ConnectScreenAccess access, Minecraft minecraft,
+                                     ServerAddress address, ServerData serverData, TransferState transferState) {
+        if (minecraft.getSingleplayerServer() != null) {
+            access.mcP2p$invokeConnect(minecraft, address, serverData, transferState);
+            return;
+        }
+        int bridgePort = P2pEndpoint.tcpPort(address.getHost(), address.getPort());
+        ServerAddress target = bridgePort == Addresses.UNREACHABLE_PORT
+                ? address
+                : new ServerAddress("127.0.0.1", bridgePort);
+        access.mcP2p$invokeConnect(minecraft, target, serverData, transferState);
     }
 
     /** Vanilla's own failure presentation: connectFailedTitle + generic reason. */

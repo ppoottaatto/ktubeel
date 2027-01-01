@@ -154,7 +154,7 @@ jobs:
         run: |
           set -eu
           /tmp/ktubeel-mockmc -listen 127.0.0.1:26003 > /tmp/mockmc.log 2>&1 &
-          /tmp/ktubeeld -v -port 26003 -psk ci-test -stun off -rendezvous off -idle 3s > /tmp/ktubeeld.log 2>&1 &
+          /tmp/ktubeeld -v -port 26003 -port-tcp 26004 -psk ci-test -stun off -rendezvous off -idle 3s > /tmp/ktubeeld.log 2>&1 &
           sleep 2
           JAR=$(ls transport/build/libs/*cli.jar)
           rm -rf /tmp/ktubeel-cache
@@ -175,3 +175,34 @@ jobs:
           sleep 6
           cat /tmp/ktubeeld.log
           grep -q "refs=4 " /tmp/ktubeeld.log
+          # Third leg: the gateway's TCP listener (raw TCP to mockmc) speaks
+          # the same Ktubeel protocol; a fresh cache repeats the refs=2 -> 4
+          # progression on the tcp-prefixed stats lines.
+          rm -rf /tmp/ktubeel-cache-tcp
+          java -cp "$JAR" ktubeel.tools.BridgeMain --ktubeel --tcp 127.0.0.1:26004 --cache /tmp/ktubeel-cache-tcp > /tmp/ktbridge-tcp.log 2>&1 &
+          sleep 2
+          cat /tmp/ktbridge-tcp.log
+          TPORT=$(sed -n 's/^BRIDGE \([0-9]*\)$/\1/p' /tmp/ktbridge-tcp.log | head -n1)
+          test -n "$TPORT"
+          java -cp "$JAR" ktubeel.tools.KtubeelClientTest 127.0.0.1 "$TPORT" | tee /tmp/ktc-tcp1.log
+          grep -q "ok=true" /tmp/ktc-tcp1.log
+          sleep 6
+          cat /tmp/ktubeeld.log
+          grep -q "tcp stats .*refs=2 " /tmp/ktubeeld.log
+          java -cp "$JAR" ktubeel.tools.KtubeelClientTest 127.0.0.1 "$TPORT" | tee /tmp/ktc-tcp2.log
+          grep -q "ok=true" /tmp/ktc-tcp2.log
+          sleep 6
+          cat /tmp/ktubeeld.log
+          grep -q "tcp stats .*refs=4 " /tmp/ktubeeld.log
+          # Fourth leg: auto-detection fallback on TCP. BridgeMain greets the
+          # plain mock Minecraft server with KTUB, gets no KTBA back, and must
+          # reconnect with raw byte passthrough so the client still works.
+          rm -rf /tmp/ktubeel-cache-raw
+          java -cp "$JAR" ktubeel.tools.BridgeMain --ktubeel --tcp 127.0.0.1:26003 --cache /tmp/ktubeel-cache-raw > /tmp/ktbridge-raw.log 2>&1 &
+          sleep 2
+          cat /tmp/ktbridge-raw.log
+          RPORT=$(sed -n 's/^BRIDGE \([0-9]*\)$/\1/p' /tmp/ktbridge-raw.log | head -n1)
+          test -n "$RPORT"
+          java -cp "$JAR" ktubeel.tools.KtubeelClientTest 127.0.0.1 "$RPORT" | tee /tmp/ktc-raw.log
+          grep -q "ok=true" /tmp/ktc-raw.log
+          grep -q "does not speak the Ktubeel protocol" /tmp/ktbridge-raw.log

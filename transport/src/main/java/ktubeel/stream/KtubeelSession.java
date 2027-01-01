@@ -23,7 +23,7 @@ import java.util.function.Consumer;
  * <p>Lifecycle of one connection:</p>
  * <ol>
  *   <li>send the {@code KTUB} hello with the manifest of hashes the client has
- *       cached on disk, and check the gateway's ack;</li>
+ *       cached on disk, and wait a short time for the gateway's ack;</li>
  *   <li>forward serverbound frames as raw packet records and decode the
  *       clientbound records, resolving references from the session ring or the
  *       disk cache;</li>
@@ -31,8 +31,26 @@ import java.util.function.Consumer;
  *       and switch both directions to opaque raw passthrough (the gateway does
  *       the same on its side).</li>
  * </ol>
+ *
+ * <p>When the peer does not answer the greeting with a {@code KTBA} ack
+ * within {@link Ktubeel#HANDSHAKE_TIMEOUT_MS}, {@link NotKtubeelException}
+ * is thrown before anything else was written, so the caller can discard this
+ * transport and reconnect without the Ktubeel layer.</p>
  */
 public final class KtubeelSession {
+
+    /**
+     * Thrown when the peer does not speak the Ktubeel protocol (an old
+     * gateway, a plain Minecraft server, ...). The caller should close the
+     * transport and fall back to raw byte passthrough on a fresh connection.
+     */
+    public static final class NotKtubeelException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        public NotKtubeelException(String message) {
+            super(message);
+        }
+    }
 
     private final BufferedInputStream localIn;
     private final OutputStream localOut;
@@ -76,14 +94,28 @@ public final class KtubeelSession {
     public static void run(InputStream localIn, OutputStream localOut,
                            InputStream tunnelIn, OutputStream tunnelOut,
                            PayloadCache cache, Runnable onAbort, Consumer<String> log) throws IOException {
+        run(localIn, localOut, tunnelIn, tunnelOut, cache, onAbort, log, Ktubeel.HANDSHAKE_TIMEOUT_MS);
+    }
+
+    /**
+     * Same as {@link #run(InputStream, OutputStream, InputStream, OutputStream,
+     * PayloadCache, Runnable, Consumer)} with an explicit handshake timeout.
+     *
+     * @param handshakeTimeoutMs how long to wait for the gateway's ack, 0 to
+     *                           wait without a limit
+     */
+    public static void run(InputStream localIn, OutputStream localOut,
+                           InputStream tunnelIn, OutputStream tunnelOut,
+                           PayloadCache cache, Runnable onAbort, Consumer<String> log,
+                           long handshakeTimeoutMs) throws IOException {
         BufferedInputStream local = new BufferedInputStream(localIn, 65536);
         BufferedInputStream tunnel = new BufferedInputStream(tunnelIn, 65536);
         KtubeelSession session = new KtubeelSession(local, localOut, tunnel, tunnelOut, cache, onAbort, log);
-        session.handshake();
+        session.handshake(handshakeTimeoutMs);
         session.serve();
     }
 
-    private void handshake() throws IOException {
+    private void handshake(long timeoutMs) throws IOException {
         List<String> manifest = cache == null ? List.of() : cache.manifest(Ktubeel.MAX_MANIFEST);
         byte[] hello = new byte[4 + 10 + manifest.size() * 16];
         int p = 0;
@@ -102,12 +134,11 @@ public final class KtubeelSession {
         tunnelOut.write(hello);
         tunnelOut.flush();
 
-        byte[] ack = new byte[11];
-        McFraming.readFully(tunnelIn, ack, 0, ack.length);
+        byte[] ack = readAck(timeoutMs);
         for (int i = 0; i < 4; i++) {
             if (ack[i] != Ktubeel.MAGIC_ACK[i]) {
-                throw new IOException("ktubeel: the gateway did not answer the Ktubeel hello; "
-                        + "is ktubeeld running there and is this address using a Ktubeel scheme?");
+                throw new NotKtubeelException(
+                        "ktubeel: the peer did not answer the Ktubeel hello (not a Ktubeel gateway?)");
             }
         }
         int version = ((ack[4] & 0xff) << 8) | (ack[5] & 0xff);
@@ -123,6 +154,42 @@ public final class KtubeelSession {
             throw new IOException("ktubeel: gateway refused the session (status " + status + ")");
         }
         log.accept("ktubeel: session accepted, manifest=" + manifest.size());
+    }
+
+    private byte[] readAck(long timeoutMs) throws IOException {
+        byte[] ack = new byte[11];
+        if (timeoutMs <= 0) {
+            McFraming.readFully(tunnelIn, ack, 0, ack.length);
+            return ack;
+        }
+        IOException[] failure = new IOException[1];
+        // The read runs on a helper thread so the same timeout logic works for
+        // both KCP streams and plain TCP sockets; closing the transport in the
+        // fallback path unblocks it.
+        Thread reader = new Thread(() -> {
+            try {
+                McFraming.readFully(tunnelIn, ack, 0, ack.length);
+            } catch (IOException e) {
+                failure[0] = e;
+            }
+        }, "ktubeel-ack");
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            reader.join(timeoutMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("ktubeel: interrupted while waiting for the gateway ack");
+        }
+        if (reader.isAlive()) {
+            throw new NotKtubeelException(
+                    "ktubeel: the peer did not answer the Ktubeel hello within " + timeoutMs + " ms");
+        }
+        if (failure[0] != null) {
+            throw new NotKtubeelException(
+                    "ktubeel: the peer did not answer the Ktubeel hello (" + failure[0].getMessage() + ")");
+        }
+        return ack;
     }
 
     private void serve() throws IOException {

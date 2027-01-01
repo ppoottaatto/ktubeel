@@ -81,9 +81,6 @@ public final class ServerCard {
                 if (P2pEndpoint.isP2pAddress(data.ip)) {
                     P2pEndpoint.warmUp(P2pEndpoint.pskFrom(data.ip));
                     warmed++;
-                } else if (P2pEndpoint.isKP2pAddress(data.ip)) {
-                    P2pEndpoint.warmUp(P2pEndpoint.pskFrom(data.ip), true);
-                    warmed++;
                 } else if (P2pEndpoint.isTcpAddress(data.ip)) {
                     P2pEndpoint.warmTcp(P2pEndpoint.tcpSecret(data.ip));
                     warmed++;

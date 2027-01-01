@@ -1,170 +1,161 @@
 # Ktubeel
 
-把 Minecraft Java 服务端的 **TCP 字节流**装进 **UDP + KCP + P2P 打洞**隧道（这部分来自
-[Tuberl](https://github.com/ppoottaatto/tuberl)），并在此之上加了 **Ktubeel 流协议**：
-对插件服 / 原版服做类似 [Keel](https://github.com/chaoji233/Keel) 的传输层优化——
-跨包字典压缩 + 内容寻址的重复包引用 + 本地磁盘缓存——**服务端无需任何插件或 Mod**，
-只要在服务器旁边跑一个网关 `ktubeeld`。
+Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具：服务端只需在原版 / 插件服旁边运行一个独立的 Go 网关 `ktubeeld`，玩家客户端安装一个 Fabric 模组，就能在 UDP 隧道或 TCP 连接上获得类似 [Keel](https://github.com/chaoji233/Keel) 的传输层优化——**跨包字典压缩、重复包引用、本地磁盘缓存**。
+
+- **服务端零改动**：不需要安装任何插件或模组，`ktubeeld` 只通过本地 TCP 连接原版 Minecraft 服务端；
+- **自动识别**：模组对每条连接都会自动探测对端是否支持 Ktubeel，支持则启用优化，不支持则退回原始字节透传，兼容旧网关与普通服务器；
+- **两种传输都支持**：UDP（KCP + AES-GCM + P2P 打洞，来自 [Tuberl](https://github.com/ppoottaatto/tuberl)）与 TCP（`-port-tcp` 监听，Ktubeel 或原始字节转发）；
+- **不改动游戏**：只改变传输编码，不解析 play 阶段数据包，与插件、模组、游戏版本无关。
 
 > 许可证与 Tuberl 一致：**LGPL-3.0-only**（见 `LICENSE`、`GPL-3.0.txt`、`NOTICE`）。
 
+## 工作原理
+
 ```
- Minecraft 客户端（Fabric + ktubeel 模组）                    服务端所在网络
- ┌───────────────────────────────────┐                ┌───────────────────────────────────┐
- │ 原版连接逻辑（完全没改）            │                │  Minecraft 插件服 / 原版服          │
- │   TCP 127.0.0.1:<临时端口>         │                │   原版 TCP 25565（零改动）          │
- │            ▲                      │                │            ▲                      │
- │            │ 普通 TCP              │                │            │ 普通 TCP              │
- │  LoopbackBridge（本机回环）         │                │  ktubeeld：Ktubeel 网关             │
- │   ├─ 普通地址：字节透传              │                │   ├─ 记录层：DEFLATE + 32K 字典      │
- │   └─ kp2p/kudp：Ktubeel 会话       │                │   ├─ 重复包 → 16 字节引用            │
- │  KCP(conv) + AES-GCM               │                │   └─ 登录态观察 / 在线模式回退         │
- └───────────────┬───────────────────┘                └───────────────┬───────────────────┘
-                 │        UDP 打洞（无中转，直连）                        │
-                 └───────────────────────────────────────────────────────┘
-                       STUN 发现公网地址 → 交换地址 → 双向打洞 → KCP
+ Minecraft 客户端（Fabric + ktubeel 模组）                  服务端所在网络
+ ┌──────────────────────────────────┐                ┌──────────────────────────────────┐
+ │ 原版连接逻辑（未改动）             │                │  Minecraft 插件服 / 原版服         │
+ │   TCP 127.0.0.1:<临时端口>        │                │   原版 TCP 25565（零改动）         │
+ │            ▲                     │                │            ▲                     │
+ │            │ 普通 TCP             │                │            │ 普通 TCP             │
+ │  LoopbackBridge（本机回环桥接）     │                │  ktubeeld：Ktubeel 网关            │
+ │   ├─ 对端支持 Ktubeel → 记录层     │                │   ├─ 记录层：DEFLATE + 32 KiB 字典 │
+ │   └─ 否则 → 原始字节透传           │                │   ├─ 重复包 → 16 字节引用           │
+ │  KCP + AES-GCM 隧道 或 直接 TCP    │                │   └─ 登录态观察 / 在线模式回退        │
+ └──────────────┬───────────────────┘                └──────────────┬───────────────────┘
+                │   UDP 打洞（KCP，AES-GCM）或 TCP 直连                 │
+                └────────────────────────────────────────────────────┘
 ```
 
 ## 地址形式
 
-模组拦截以下虚拟地址（不区分大小写，可写在 `ktubeel.txt` 或服务器列表里）：
+模组拦截以下地址（前缀不区分大小写，可写在 jar 内的 `ktubeel.txt`，也可在游戏内「直接连接」里填写）：
 
-| 地址 | 路径 | 隧道协议 | 说明 |
-| --- | --- | --- | --- |
-| `p2p:<密码>` | STUN + rendezvous 打洞 | 透传字节（Tuberl 兼容） | 适用于任意 `ktubeeld`（老 `tuberld` 亦可） |
-| `udp:主机:端口[#密码]` | 直连已知 UDP 端点 | 透传字节 | 无需 rendezvous；可匿名（X25519）或带 `#密码` |
-| `tcp:<密码>` | rendezvous 问服务端公网 IPv6 | 无隧道（原版 TCP 直连） | 不经过网关，无优化 |
-| `kp2p:<密码>` | STUN + rendezvous 打洞 | **Ktubeel** | 连接运行 `ktubeeld` 的服务端，启用优化 |
-| `kudp:主机:端口[#密码]` | 直连已知 UDP 端点 | **Ktubeel** | 同上，直连形式 |
+| 地址 | 路径 | 说明 |
+| --- | --- | --- |
+| `p2p:<密码>` | STUN + rendezvous 打洞 + UDP/KCP 隧道 | 默认入口，适合没有公网 IP 的客户端 |
+| `udp:主机:端口[#密码]` | 直连已知 UDP 端点（KCP 隧道） | 无需 rendezvous；`#密码` 可省略（匿名直连，服务端未开 `-psk-only` 时可用） |
+| `tcp:<密码>` | 通过 rendezvous 查询服务端公网 IPv6，再直接 TCP 连接 | 不走 KCP 隧道；对端是 TCP 网关时自动启用 Ktubeel |
+| `主机:端口`（原版直连） | 模组本地 TCP 桥接 | 对端是 TCP 网关时自动启用 Ktubeel，否则透明转发（单人游戏不受影响） |
 
-- `ktubeeld` 对两种客户端都兼容：客户端首 4 字节是 `KTUB` 即进入 Ktubeel 协议，
-  否则按旧版 Tuberl 行为逐字节桥接。
-- 只有 `kp2p:` / `kudp:` 会请求优化；普通 `p2p:` / `udp:` 保持纯透传，不会打扰没升级的网关。
+**所有连接都会自动判断优化是否可用**，不需要特殊前缀：
+
+1. 模组先向对端发送 Ktubeel 握手（`KTUB`）；
+2. 对端是 `ktubeeld` 网关并回 `KTBA`：这条连接启用记录层压缩与重复包引用；
+3. 对端是旧版 `tuberld` 网关或普通 Minecraft 服务端：自动改用新连接做原始字节透传（`udp:`/`p2p:` 或 `tcp:`/原版直连都同样适用）；
+4. 探测失败的结果会记住 60 秒，期间的后续连接直接透传，不再重复等待。
 
 ## 快速开始
 
 ### 1. 服务端：运行网关 `ktubeeld`
 
-`ktubeeld` 的参数与 `tuberld` 完全相同（它本身就是同一个程序改了名字并加了 Ktubeel 网关）：
-
-```powershell
-ktubeeld.exe -port 25565 -psk "换成随机串"
+```bash
+# UDP 与 Minecraft TCP 都用 25565
+./ktubeeld -port 25565 -psk "换成随机串"
 ```
 
-- `-port` 同时作为 UDP 监听端口和 Minecraft TCP 目标端口（默认 25565）；
-- `-port-udp` / `-port-mc` 分别覆盖它们，例如 Minecraft 在 26000 而 UDP 26000 已被别的程序占用时：
-  `ktubeeld.exe -port 26100 -port-mc 26000 -psk "随机串"`；
-- UDP 必须能从公网（或对端）直达；`-psk` 用于 rendezvous 与 `p2p:`/`kp2p:` 客户端；
-  匿名直连（无密码的 `udp:`/`kudp:`）默认可用，`-psk-only` 拒绝匿名；
-- `-v` 打印每条会话的统计（`stats raw_in=… backend_wire=… tunnel_out=… refs=… saved_payload=…% saved_wire=…%`）；
-- 其它参数（`-stun`、`-rendezvous`、`-proxy-protocol`、`-port-tcp`、`-idle`、`-refresh`、
-  `-check-psk`、`-log`）含义见 `ktubeeld -h` 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+```bash
+# 分开指定端口，并同时开启 TCP 监听（TCP 压缩 / 原版直连压缩需要）
+# UDP 26001 与 TCP 26001 都转发到本机 Minecraft 的 TCP 26000
+./ktubeeld -port 26001 -port-mc 26000 -port-tcp 26001 -psk "换成随机串"
+```
+
+- `-port` 同时作为 UDP 监听端口与默认的 Minecraft TCP 目标端口；
+- `-port-udp` / `-port-mc` 分别覆盖两者；
+- `-port-tcp` 额外监听一个 TCP 端口：客户端以 `KTUB` 握手就进入 Ktubeel 协议，否则按原始字节转发给 Minecraft 服务端。`tcp:` 地址使用服务端的公网 IPv6 端口，因此要让 `tcp:` 生效，`-port-tcp` 应与公网 UDP 端口相同；
+- UDP 必须能从公网（或对端）直达；`-psk` 用于 rendezvous 与 `p2p:` 客户端；
+- `-v` 打印每条会话的统计（见下文）；
+- 其它参数（`-stun`、`-rendezvous`、`-proxy-protocol`、`-idle`、`-refresh`、`-check-psk`、`-log`）见 `ktubeeld -h` 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ### 2. 客户端：安装模组
 
-把 `ktubeel-1.0.0+mc26.3fabric.jar`（MC 26.3 / Java 25，Fabric Loader ≥ 0.20.1）或
-`ktubeel-1.0.0+mc1.21.11fabric.jar`（MC 1.21.11 / Java 21，Loader ≥ 0.16.14）放进 `mods/`，
-**不需要 Fabric API**。
+把对应版本的模组 jar 放进该游戏实例的 `mods/` 目录，不需要 Fabric API：
 
-服务器列表来自 jar 内的 `ktubeel.txt`（一行一个，规则与 Tuberl 相同：`名称:地址`；
-带引号时以引号为界）：
+- `ktubeel-1.0.0+mc26.3fabric.jar`：Minecraft 26.3 / Java 25 / Fabric Loader ≥ 0.20.1；
+- `ktubeel-1.0.0+mc1.21.11fabric.jar`：Minecraft 1.21.11 / Java 21 / Fabric Loader ≥ 0.16.14。
+
+在游戏内「多人游戏 → 直接连接」填上表中的任意一种地址即可。也可以把服务器写进 jar 内的 `ktubeel.txt`（一行一个，`名称:地址`，规则见文件内注释）：
 
 ```
-我的插件服:kp2p:my-secret
-直连优化服:kudp:203.0.113.7:25565
-旧版隧道服:p2p:other-secret
+我的插件服:p2p:my-secret
+直连优化服:udp:203.0.113.7:26001#my-secret
+IPv6 直连:tcp:my-secret
 原版直连:mc.example.com
 ```
 
-也可以在「直接连接」里填 `kp2p:<密码>` 或 `kudp:主机:端口[#密码]`。
+## 确认优化生效
 
-### 3. 确认优化生效
-
-以 `-v` 运行 `ktubeeld`，玩家断线后（或 `-idle` 超时后）日志会出现类似：
+以 `-v` 运行 `ktubeeld`，会话结束后日志会出现类似：
 
 ```
 stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98 ref_bytes=164160 raw_packets=336 manifest=0 saved_payload=92.9% saved_wire=11.6%
 ```
 
-- `raw_in`：服务器下发、**解压后**的包 payload 总字节。原版服务端对 ≥256 B 的包本来就会逐包
-  zlib 压缩，所以它比原版真实线缆流量大得多（实测约 8.6% 线缆/负载比）；
-- `backend_wire`：网关从 Minecraft 服务端 TCP 实际读到的线缆字节（原版压缩后，公平基线）；
-- `tunnel_out`：写入隧道的记录层字节（不含 KCP 重传、UDP/IP 头与加密 tag 开销）；
-- `refs` / `ref_bytes`：被替换成引用的包数与对应解压 payload 字节数；
-- `manifest`：客户端 Hello 里带来的磁盘缓存哈希数（回访玩家 > 0）；
-- `saved_payload = 1 - tunnel_out/raw_in`：记录层相对解压 payload 的压缩率，数字好看但**不是**
-  相对原版的带宽节省；
-- `saved_wire = 1 - tunnel_out/backend_wire`：相对原版直连线缆流量的节省上限（仍未扣 KCP/UDP
-  开销）。首次进服通常只有百分之十几到三四十，带热缓存的回访可以到 ~90%。
+- `raw_in`：服务器下发、**解压后**的数据包负载总字节。原版服务端对 ≥ 256 B 的包本来就会逐包 zlib 压缩，所以它比原版真实线缆流量大得多；
+- `backend_wire`：网关从 Minecraft 服务端 TCP 实际读到的字节数（原版压缩后的真实线缆流量，公平基线）；
+- `tunnel_out`：写入隧道的记录层字节（不含 KCP 重传、UDP/IP 头与加密开销）；
+- `refs` / `ref_bytes`：被替换为 16 字节引用的包数及对应的解压负载字节数；
+- `manifest`：客户端握手时带来的磁盘缓存哈希数量（回访玩家 > 0）；
+- `saved_payload = 1 - tunnel_out / raw_in`：相对解压负载的压缩率，包含原版本来就有的 zlib，**不代表**相对原版的带宽节省；
+- `saved_wire = 1 - tunnel_out / backend_wire`：相对原版直连线缆流量的节省上限。首次进服通常只有百分之十几到三四十；带热缓存的回访由于命中跨连接引用，可以接近 90%。实际隧道还包含 KCP/UDP/IP 开销，因此真实端到端节省会略低于该值。
 
-## Ktubeel 做了什么 / 没做什么
+客户端侧：
 
-**做了**（全部是包级别的传输编码，不改游戏语义、不改服务端）：
+- 首次进服后游戏目录下会出现 `ktubeel-cache/`（32 位十六进制哈希文件名），之后进服 `logs/latest.log` 中可见 `ktubeel: session accepted, manifest=<非 0>`；
+- 日志中的 `ktubeel: peer does not speak the Ktubeel protocol, using raw passthrough` 表示对端不支持 Ktubeel，已自动纯字节透传。
 
-1. **跨包流式压缩**：把原版帧解成 payload 后，用「上 32 KiB 明文字典 + 原始 DEFLATE」重新
-   压缩，窗口跨包共享，重复/相似数据远好于逐包 zlib；单条记录缩小到 20 字节级别很常见。
-2. **重复包引用**：clientbound payload 的 16 字节内容哈希在「本会话 8 MiB 确定性 ring」或
-   「客户端 Hello 声明的 manifest」里命中时，只发 `RecordRef`（1+16 字节）；
-   客户端用同一套算法维护 ring，并在磁盘缓存里保存 payload，回访时 manifest 命中后
-   **连第一次都不用重发**。
-3. **零服务端改动**：`ktubeeld` 在服务器旁边作为独立进程（或与服务器同机）运行，只连
-   `127.0.0.1:<mc端口>` 的原版 TCP；网关只理解原版分帧与 clientbound 登录阶段 3 个包 id，
-   play 数据包完全按字节转发，因此与插件、模组、版本无关。
-4. **安全回退**：登录阶段（凭据/密钥交换）绝不缓存；一旦后端发 `Encryption Request`
-   （在线模式），双方在 `Encryption Response` 后切回**原始字节透传**，端到端加密照常。
+## 做了什么 / 没做什么
+
+**做了**（全部是传输编码层面的优化，不改变游戏语义）：
+
+1. **跨包流式压缩**：把原版帧解为负载后，用「最近 32 KiB 明文字典 + 原始 DEFLATE」重新压缩，窗口跨包共享；
+2. **重复包引用**：登录结束后，长度 256 B – 4 MiB 的客户端下行包按内容哈希寻址；本会话内重复或客户端磁盘缓存中已有的包只发 16 字节引用；
+3. **跨连接缓存**：客户端把见过的包缓存在 `ktubeel-cache/`，下次连接在握手中声明最近使用的至多 2048 条哈希，回访时网关可直接引用；
+4. **安全回退**：登录阶段不缓存不引用；后端发出 `Encryption Request`（在线模式）时，等客户端回应后双方切回原始字节透传，不破坏连接；
+5. **TCP 与 UDP 均可用**：UDP/KCP 隧道与 `-port-tcp` 的 TCP 连接共用同一套 Ktubeel 协议。
 
 **没做**（与服务端同进程的 Keel 相比的边界）：
 
-- 无法拿到服务端语义（区块、调色板、光照、heightmap 编码、实体追踪裁剪）→ 没有 Keel 那种
-  区块级语义压缩；
-- 无法降低服务端 CPU / 发包开销，反而两端各多一次分帧解码与 DEFLATE；
-- 在线模式（正版验证）后端会在加密后回退原始透传，无优化；离线模式（`online-mode=false`，
-  多数插件服/私服、以及 Velocity/Paper 关掉加密的后端）全程生效；
-- 首次进入新区块/新场景时只有流式压缩收益，重复包与回访收益要等相同 payload 再次出现。
+- 拿不到服务端语义（区块、调色板、光照、实体追踪等），没有区块级语义压缩；
+- 不降低服务端 CPU/发包开销，两端各多一次分帧解码与重新压缩；
+- 在线模式（`online-mode=true`）后端会回退到原始字节透传，能正常游戏但没有包级优化；离线模式（`online-mode=false`，多数插件服/私服）全程生效；
+- 新探索区域首次出现的包只有流式压缩收益，重复包与回访收益需相同内容再次出现。
+
+## 兼容性与注意事项
+
+- **在线模式**：自动回退原始透传，不破坏正版验证与端到端加密；
+- **TCP 监听不加密**：`-port-tcp` 上的 Ktubeel 协议与原始转发都是明文 TCP（与原版直连相同）；需要隧道加密请使用 `p2p:` / `udp:` 的 KCP + AES-GCM；
+- **模组兼容**：不替换 Minecraft 网络栈，与 Sodium、ReplayMod、Fabric API 等模组共存；
+- **网关构建**：`ktubeeld` 必须用 **Go 1.27+** 编译。Go 1.25/1.26 的 `compress/flate` 在预置字典 + stored 块输出时有已知 bug（详见 [docs/KTUBEEL.md](docs/KTUBEEL.md)），`tunnel/go.mod` 已声明 `go 1.27`，旧工具链下网关会退化为不带字典的 DEFLATE 并打印 warning；
+- **单人游戏**：原版单人世界不经过桥接；`localhost` 等普通地址只在多人连接时桥接。
 
 ## 目录
 
 | 路径 | 内容 |
 | --- | --- |
-| `tunnel/` | Go 服务端：`ktubeeld` 网关（含自实现 KCP、STUN、rendezvous）与命令行工具；`internal/ktubeel/` 是网关侧 Ktubeel 协议实现 |
-| `transport/` | 纯 Java（21）客户端传输层：隧道、`ktubeel.stream` 协议实现、`LoopbackBridge`、CLI 工具 |
+| `tunnel/` | Go 服务端：`ktubeeld` 网关（KCP、STUN、rendezvous、TCP 转发）与命令行工具；`internal/ktubeel/` 为 Ktubeel 协议实现 |
+| `transport/` | 纯 Java 客户端传输层：KCP 隧道、Ktubeel 协议（`ktubeel.stream`）、`LoopbackBridge`、CLI 工具 |
 | `mod/` | Fabric 26.3 客户端模组（Mixin 接入原版连接流程） |
 | `mod-1.21.11/` | Fabric 1.21.11 客户端模组（同一份源码的旧版本适配） |
-| `docs/` | [KTUBEEL.md](docs/KTUBEEL.md) 协议规范、[ARCHITECTURE.md](docs/ARCHITECTURE.md) 隧道架构、NAT 打洞与 rendezvous 说明 |
-| `.github/workflows/ci.yml` | 全部编译/测试在 GitHub Actions 完成（Go 单测、Gradle 构建与 mixin 校验、Java↔Go 互操作） |
+| `docs/` | 协议与架构文档（见下） |
+| `.github/workflows/ci.yml` | 持续集成：Go 测试与交叉编译、Gradle 单测与模组构建、Java↔Go 互操作 |
 
 ## 构建与测试
 
-本仓库不使用本地 Gradle 依赖，全部构建交给 GitHub Actions（push 触发）：
+构建与测试由 GitHub Actions 自动完成（`push` 触发），本地无特殊依赖：
 
-- `tunnel (go)`：Go 1.27 + `go vet ./...`、`go test ./...`，交叉编译 7 个服务端/客户端工具到 `dist/`；
-  > 网关必须用 **Go 1.27+** 编译：Go 1.25/1.26 的 `compress/flate` 存在预置字典 + stored 块
-  > 输出损坏的 bug（详见 [docs/KTUBEEL.md](docs/KTUBEEL.md) 记录层一节），`tunnel/go.mod`
-  > 已声明 `go 1.27`，且 `ktubeeld` 启动自检发现旧工具链时会自动退化并打 warning。
-- `mod (gradle)`：Java 25 + Gradle，`./gradlew :transport:test :mod:build :mod-1.21.11:build :transport:cliJar`，
-  并校验两个模组 jar 中声明的 mixin 类都存在；其中 `:transport:test` 包含 Ktubeel 协议单测
-  与会话测试；
-- `java <-> go interop`：两组端到端测试
-  - 原有透传：`ktubeel-echo` + `ktubeeld` + `BridgeMain` + `SelfTest`；
-  - Ktubeel：`ktubeel-mockmc`（脚本化假服务端）+ `ktubeeld -v` + `BridgeMain --ktubeel --cache`
-    + `KtubeelClientTest`，第一遍要求网关日志 `refs=2`，复用磁盘缓存的第二遍要求 `refs=4`。
-
-也可以用 `node tools/push.mjs` 推送代码到 GitHub、`node tools/release.mjs` 发布 release：
-
-- **版本号固定 `1.0.0`**（模组、transport、`ktubeeld` 一致；除非特别要求改版本，不改号）；
-- **仓库始终只保留一个 release**：每次发布脚本先删除全部旧 release 与 tag，再以 `v1.0.0` 重新
-  创建全新 release，并上传 `dist/` 里的 6 个产物（`ktubeel-1.0.0+mc*.jar` 与四个 `ktubeeld-*`）；
-- **release 介绍固定取自 [docs/RELEASE.md](docs/RELEASE.md)**，每次都按「全新发布」写一份面向新访客
-  的完整项目介绍（功能、下载物、用法、实测数据），不写版本间的增量 changelog。
+- **`tunnel (go)`**：Go 1.27，`go vet ./...`、`go test ./...`，交叉编译 Windows/Linux × amd64/arm64 的 7 个命令行工具；
+- **`mod (gradle)`**：Java 25，`./gradlew :transport:test :mod:build :mod-1.21.11:build :transport:cliJar`，并校验模组 jar 中声明的 Mixin 类均存在；
+- **`java <-> go interop`**：真实 `ktubeeld` + 假服务端 `ktubeel-mockmc` + Java 桥的端到端测试，覆盖 UDP/KCP 透传、Ktubeel（首次 `refs=2`、复用缓存 `refs=4`）、TCP 监听上的 Ktubeel，以及自动回退到原始 TCP。
 
 ## 文档
 
-- [docs/RELEASE.md](docs/RELEASE.md)：当前 release 的完整介绍（每次发布按全新发布重写）；
-- [docs/KTUBEEL.md](docs/KTUBEEL.md)：Ktubeel 流协议 v1 的完整格式与两端一致性规则；
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：隧道（KCP、加密、信令、线程模型）；
+- [docs/KTUBEEL.md](docs/KTUBEEL.md)：Ktubeel 流协议 v1 的格式、两端一致性规则与自动探测说明；
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：隧道架构（KCP、加密、信令、线程模型）；
 - [docs/NAT-TRAVERSAL.md](docs/NAT-TRAVERSAL.md)：打洞原理与自检 `ktubeel-check`；
-- [docs/RENDEZVOUS.md](docs/RENDEZVOUS.md)：rendezvous 传输与私有化替换。
+- [docs/RENDEZVOUS.md](docs/RENDEZVOUS.md)：rendezvous 传输与私有化部署；
+- [docs/RELEASE.md](docs/RELEASE.md)：当前版本的发布介绍。
 
 ## 许可
 
-LGPL-3.0-only。派生自 Tuberl（Copyright 其作者），Ktubeel 新增部分同样以 LGPL-3.0-only 发布。
+LGPL-3.0-only。派生自 Tuberl（版权归其作者），Ktubeel 新增部分同样以 LGPL-3.0-only 发布。

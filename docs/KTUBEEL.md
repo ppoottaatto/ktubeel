@@ -3,10 +3,10 @@
 Ktubeel 在 Tuberl 的加密 KCP 隧道**之上**再加一层「通道内协议」，用于给原版 Minecraft
 （含插件服）做类似 Keel 的带宽优化，同时**不改动服务端、不解析 play 阶段数据包**。
 
-- 网关：`ktubeeld`（就是原来的 Tuberl 转发器，每条通道在 KCP 握手、AES-GCM 解密之后进入
-  `internal/ktubeel.Serve`）。
-- 客户端：Fabric 模组的回环桥（`LoopbackBridge` 的 Ktubeel 模式），经由
-  `ktubeel.stream.KtubeelSession` 在「本机原版 TCP」与「隧道字节流」之间转码。
+- 网关：`ktubeeld`（就是原来的 Tuberl 转发器）。UDP/KCP 通道在握手与 AES-GCM 解密之后、以及
+  `-port-tcp` 的 TCP 监听连接，都进入同一个 `internal/ktubeel.Serve`。
+- 客户端：Fabric 模组的回环桥 `LoopbackBridge`，经由 `ktubeel.stream.KtubeelSession` 在
+  「本机原版 TCP」与「对端字节流（KCP 通道或直连 TCP）」之间转码；每条连接都会自动探测对端。
 
 一句话：**网关理解原版分帧（长度 VarInt + 可选 zlib），把解压后的数据包负载用
 「跨包字典的原始 DEFLATE 记录」重新压缩，并对内容相同的 clientbound 包直接发 16 字节
@@ -14,7 +14,12 @@ Ktubeel 在 Tuberl 的加密 KCP 隧道**之上**再加一层「通道内协议�
 
 ## 1. 通道建立与 Hello
 
-每条隧道通道（KCP conv）建立后，客户端先发 4 字节魔数：
+每条通道可以是：
+
+- **UDP/KCP 隧道**里的一个 KCP conv（`p2p:` / `udp:`，隧道内每个数据报 AES-GCM 加密）；
+- **TCP 直连**（`ktubeeld -port-tcp` 的监听端口；`tcp:` 与原版直连经模组桥接时也走这里，明文 TCP）。
+
+通道建立后，客户端先发 4 字节魔数：
 
 ```
 "KTUB"                                    4 字节
@@ -24,8 +29,8 @@ count    u32 big-endian                   4 字节（≤ 2048）
 hashes   count × 16 字节                  SHA-256(payload) 的前 16 字节
 ```
 
-- 服务端若读到的前 4 字节不是 `KTUB`，按旧版 Tuberl 客户端处理，原样字节桥接
-  （`ktubeeld` 兼容未升级的客户端）。
+- 服务端若读到的前 4 字节不是 `KTUB`，按旧版 Tuberl / 原版客户端处理，原样字节桥接
+  （`ktubeeld` 兼容未升级的客户端与直接连 TCP 监听的原版客户端）。
 - 否则回 11 字节 Ack：
 
 ```
@@ -39,6 +44,22 @@ status   u8                               1 字节
 - `hashes` 是客户端对同内容 payload 的缓存声明（来自本地 `ktubeel-cache/` 目录，最多 2048
   个，最近使用的优先）。网关只会在**登录阶段结束后**用这些哈希发引用，绝不会用于登录包。
 - 客户端在收到 Ack 且 `status == 0`、`version == 1` 之后才开始原版 Minecraft 协议交互。
+
+### 1.1 客户端自动探测与回退
+
+客户端不再通过地址前缀选择协议：
+
+1. 每条本机连接建立对应的对端通道（新 KCP conv 或新 TCP 连接）后，先发送完整 Hello；
+2. 最多等待 `1500 ms` 读取 Ack：前 4 字节是 `KTBA` 且 `status == 0` → 该连接使用 Ktubeel；
+   若是 `KTBA` 但版本不符 / status 非 0 → 直接报错（对端确实是 Ktubeel 网关，但无法协商）；
+3. 若 Ack 前 4 字节不是 `KTBA`、读取出错或等待超时 → 判定对端不支持 Ktubeel，丢弃这次
+   通道（若通道是隧道则新开一个 conv，若是 TCP 则新开一条连接），在新通道上做**原始字节透传**；
+   本机连接本身不受影响，游戏正常继续；
+4. 探测失败的结果在该回环桥上缓存 60 秒，期间的后续连接直接透传，不再重复发送 Hello；
+   60 秒后会再探测一次（以防对端升级成 `ktubeeld`）。
+
+因此 `p2p:` / `udp:` / `tcp:` / 原版直连都不区分是否优化：对端是 `ktubeeld` 就自动压缩，
+否则自动透传。
 
 ## 2. 记录层（Record Layer）
 
@@ -73,8 +94,8 @@ data      compLen 字节        原始 DEFLATE（nowrap）压缩数据
 | `0x03` | `RecordRawSwitch` | 空（客户端 → 网关，见第 4 节） |
 
 - 客户端不得发送 `RecordRef`；网关收到即以协议错误断开。
-- 记录层不提供完整性校验（DEFLATE 本身没有 CRC）；完整性由下层隧道每个数据报的 AES-GCM
-  保证。
+- 记录层不提供完整性校验（DEFLATE 本身没有 CRC）；UDP/KCP 通道的完整性由下层每个数据报的
+  AES-GCM 保证；TCP 通道与原版直连一样依赖 TCP 校验和，不额外加密。
 
 ## 3. 原版分帧与登录态观察
 
@@ -153,5 +174,8 @@ play 阶段的数据包内容完全不解析，因此与游戏版本、插件、
   Set Compression、加密切换、旧客户端透传、坏 Hello 拒绝）。
 - `transport/src/test/java/ktubeel/stream/*`：Java 侧同样的协议单测与会话级测试。
 - CI `interop` 任务：真实的 `ktubeeld` + 脚本化假服务端 `ktubeel-mockmc` + Java 桥
-  `BridgeMain --ktubeel` + `KtubeelClientTest`，第一遍要求网关日志出现 `refs=2`，
-  复用同一磁盘缓存的第二遍要求 `refs=4`（含 manifest 命中）。
+  `BridgeMain --ktubeel` + `KtubeelClientTest`：
+  - UDP/KCP 隧道：第一遍要求网关日志出现 `refs=2`，复用同一磁盘缓存的第二遍要求 `refs=4`（含 manifest 命中）；
+  - TCP 监听（`-port-tcp`）：新缓存重复 `refs=2` → `refs=4`，断言 `tcp stats` 行；
+  - TCP 自动回退：`BridgeMain --ktubeel --tcp` 直连普通 `ktubeel-mockmc`，桥日志出现
+    `does not speak the Ktubeel protocol`，客户端仍 `ok=true`。

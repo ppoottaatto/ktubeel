@@ -16,11 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ppoottaatto/ktubeel/tunnel/internal/ktubeel"
 	"github.com/ppoottaatto/ktubeel/tunnel/internal/tunnel"
 )
 
-// Version of the forwarder. Ktubeel keeps the release line at 1.0.0
-// (mod and forwarder alike) unless explicitly requested otherwise.
+// Version of the forwarder.
 const Version = "1.0.0"
 
 func main() {
@@ -28,7 +28,7 @@ func main() {
 		port       = flag.Int("port", 25565, "port used for both the UDP listener and the Minecraft TCP target")
 		portUDP    = flag.Int("port-udp", 0, "external UDP port of the tunnel (defaults to -port)")
 		portMC     = flag.Int("port-mc", 0, "TCP port of the local Minecraft server (defaults to -port)")
-		portTCP    = flag.Int("port-tcp", 0, "also listen on this TCP port and forward raw bytes (disabled when 0)")
+		portTCP    = flag.Int("port-tcp", 0, "also listen on this TCP port: Ktubeel when the client greets with KTUB, raw forward otherwise (disabled when 0)")
 		psk        = flag.String("psk", os.Getenv("KTUBEEL_PSK"), "shared secret for rendezvous clients (optional)")
 		pskOnly    = flag.Bool("psk-only", false, "reject direct clients that cannot present the shared secret")
 		proxyProto = flag.Bool("proxy-protocol", false, "send a PROXY protocol header with the address the client reported, so the Minecraft server sees the player instead of 127.0.0.1")
@@ -95,7 +95,7 @@ func main() {
 	targetAddr := fmt.Sprintf("127.0.0.1:%d", mcPort)
 	logger.Printf("udp %d -> minecraft 127.0.0.1:%d", udpPort, mcPort)
 	if *portTCP > 0 {
-		logger.Printf("tcp %d -> minecraft 127.0.0.1:%d (raw forward)", *portTCP, mcPort)
+		logger.Printf("tcp %d -> minecraft 127.0.0.1:%d (Ktubeel or raw forward)", *portTCP, mcPort)
 		go forwardTCP(fmt.Sprintf(":%d", *portTCP), targetAddr, logger)
 	}
 	servers := splitList(*stunList)
@@ -135,35 +135,44 @@ func main() {
 	}
 }
 
-// forwardTCP accepts plain TCP connections and relays them byte for byte to the
-// Minecraft server. No PROXY protocol, no address rewriting: identical to what a
-// player would get from connecting directly.
+// forwardTCP accepts TCP connections and serves them with the same Ktubeel
+// gateway code as the KCP channels: a client that greets with the KTUB hello
+// gets the optimized record layer, anything else is relayed byte for byte to
+// the Minecraft server. No PROXY protocol, no address rewriting: raw clients
+// get exactly what they would get from connecting directly.
 func forwardTCP(listenAddr, targetAddr string, logger *log.Logger) {
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		logger.Printf("tcp forward disabled: %v", err)
 		return
 	}
+	defer listener.Close()
+	serveTCP(listener, targetAddr, logger)
+}
+
+// serveTCP runs the accept loop of forwardTCP on an existing listener.
+func serveTCP(listener net.Listener, targetAddr string, logger *log.Logger) {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			logger.Printf("tcp accept: %v", err)
 			return
 		}
-		go func(client net.Conn) {
-			defer client.Close()
-			backend, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
-			if err != nil {
-				logger.Printf("tcp dial %s: %v", targetAddr, err)
-				return
-			}
-			defer backend.Close()
-			done := make(chan struct{}, 2)
-			go func() { _, _ = io.Copy(backend, client); done <- struct{}{} }()
-			go func() { _, _ = io.Copy(client, backend); done <- struct{}{} }()
-			<-done
-		}(conn)
+		go serveTCPConn(conn, targetAddr, logger)
 	}
+}
+
+func serveTCPConn(client net.Conn, targetAddr string, logger *log.Logger) {
+	backend, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if err != nil {
+		logger.Printf("tcp dial %s: %v", targetAddr, err)
+		client.Close()
+		return
+	}
+	logf := func(format string, args ...any) {
+		logger.Printf("tcp "+format, args...)
+	}
+	ktubeel.Serve(client, backend, logf)
 }
 
 func splitList(s string) []string {

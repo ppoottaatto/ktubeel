@@ -3,10 +3,11 @@ package ktubeel.stream;
 /**
  * Constants of the Ktubeel stream protocol (version 1).
  *
- * <p>Ktubeel runs on top of the tunnel's KCP stream, which is already
- * authenticated and encrypted. The gateway ({@code ktubeeld}) opens one
- * Minecraft server connection per channel and re-encodes the vanilla packet
- * stream:</p>
+ * <p>Ktubeel runs on top of any reliable byte stream: the tunnel's KCP
+ * channel (authenticated and encrypted) or a plain TCP connection to the
+ * gateway's {@code -port-tcp} listener. The gateway ({@code ktubeeld}) opens
+ * one Minecraft server connection per channel and re-encodes the vanilla
+ * packet stream:</p>
  *
  * <ul>
  *   <li>packets are grouped into records compressed with raw DEFLATE and a
@@ -37,6 +38,12 @@ public final class Ktubeel {
 
     /** Protocol version carried in the hello and the ack. */
     public static final int PROTOCOL_VERSION = 1;
+
+    /**
+     * How long the client waits for the gateway's hello ack before treating
+     * the peer as a non-Ktubeel endpoint and falling back to raw bytes.
+     */
+    public static final long HANDSHAKE_TIMEOUT_MS = 1500;
 
     /** Largest number of cached payload hashes a client may offer. */
     public static final int MAX_MANIFEST = 2048;

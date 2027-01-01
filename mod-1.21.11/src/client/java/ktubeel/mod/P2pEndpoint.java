@@ -32,11 +32,16 @@ import org.slf4j.LoggerFactory;
  *       punch;</li>
  *   <li>{@code udp:host:port[#secret]} - connect straight to a known endpoint,
  *       no rendezvous and no punching;</li>
- *   <li>{@code kp2p:<secret>} and {@code kudp:host:port[#secret]} - the same
- *       two forms, but the bridge speaks the Ktubeel protocol to a Ktubeel
- *       gateway ({@code ktubeeld}) and keeps a payload cache on disk for
- *       repeat-visit references.</li>
+ *   <li>{@code tcp:<secret>} - learn the peer's public IPv6 endpoint and use a
+ *       plain TCP connection;</li>
+ *   <li>a vanilla {@code host:port} entered in the game gets a loopback bridge
+ *       that dials the server over plain TCP.</li>
  * </ul>
+ *
+ * <p>Every bridge auto-detects the Ktubeel protocol on the peer: it greets
+ * with the Ktubeel hello and falls back to opaque bytes when the peer does not
+ * answer (an old {@code tuberld} gateway or a plain Minecraft server). The
+ * shared payload cache backs repeat-visit references on Ktubeel peers.</p>
  *
  * <p>Every distinct endpoint keeps its own bridge (one loopback listener and one
  * UDP socket), so the server list can ping all of them. Direct bridges only bind
@@ -112,7 +117,7 @@ public final class P2pEndpoint {
         return thread;
     });
 
-    /** key -> bridge; keys are "p2p|secret" or "udp|host:port|secret". */
+    /** key -> bridge; keys are "p2p|secret", "udp|host:port|secret" or "tcp|host:port". */
     private static final Map<String, LoopbackBridge> BRIDGES = new LinkedHashMap<>();
     /** Content cache shared by every Ktubeel bridge, created on first use. */
     private static volatile PayloadCache payloadCache;
@@ -162,21 +167,6 @@ public final class P2pEndpoint {
 
     public static boolean isUdpAddress(String raw) {
         return Addresses.isUdp(raw);
-    }
-
-    /** True for {@code kp2p:<secret>}: rendezvous + Ktubeel protocol. */
-    public static boolean isKP2pAddress(String raw) {
-        return Addresses.isKP2p(raw);
-    }
-
-    /** True for {@code kudp:host:port[#secret]}: direct UDP + Ktubeel protocol. */
-    public static boolean isKUdpAddress(String raw) {
-        return Addresses.isKUdp(raw);
-    }
-
-    /** True for an address that asks for the Ktubeel protocol. */
-    public static boolean isKtubeelAddress(String raw) {
-        return Addresses.isKtubeel(raw);
     }
 
     /** True for both virtual forms. */
@@ -266,17 +256,25 @@ public final class P2pEndpoint {
         }, EXECUTOR);
     }
 
-    /** Resolves a {@code tcp:} secret in the background, for the server list ping. */
+    /** Resolves a {@code tcp:} secret in the background and prepares its bridge. */
     public static void warmTcp(String secret) {
-        resolveTcp(secret);
+        resolveTcp(secret).thenAccept(target -> {
+            if (target != null) {
+                tcpPort(target.getHostString(), target.getPort());
+            }
+        });
     }
 
-    private static String directKey(InetSocketAddress peer, String secret, boolean ktubeel) {
-        return (ktubeel ? "kudp|" : "udp|") + Addresses.format(peer) + "|" + (secret == null ? "" : secret);
+    private static String directKey(InetSocketAddress peer, String secret) {
+        return "udp|" + Addresses.format(peer) + "|" + (secret == null ? "" : secret);
     }
 
-    private static String rendezvousKey(String secret, boolean ktubeel) {
-        return (ktubeel ? "kp2p|" : "p2p|") + secret;
+    private static String rendezvousKey(String secret) {
+        return "p2p|" + secret;
+    }
+
+    private static String tcpKey(String host, int port) {
+        return "tcp|" + host.toLowerCase(java.util.Locale.ROOT) + ":" + port;
     }
 
     /**
@@ -317,8 +315,8 @@ public final class P2pEndpoint {
     }
 
     /** Gets or creates the bridge for a direct endpoint. Caller holds LOCK. */
-    private static LoopbackBridge directBridgeLocked(InetSocketAddress peer, String secret, boolean ktubeel) {
-        String key = directKey(peer, secret, ktubeel);
+    private static LoopbackBridge directBridgeLocked(InetSocketAddress peer, String secret) {
+        String key = directKey(peer, secret);
         LoopbackBridge existing = liveLocked(key);
         if (existing != null) {
             return existing;
@@ -326,11 +324,29 @@ public final class P2pEndpoint {
         try {
             P2pClient client = P2pClient.direct(secret, peer);
             LoopbackBridge created = new LoopbackBridge(client, CHANNEL_TIMEOUT_MS, P2pEndpoint::logFailure,
-                    ktubeel ? cache() : null, ktubeel ? LOG::info : null);
+                    cache(), LOG::info);
             BRIDGES.put(key, created);
             return created;
         } catch (IOException e) {
             LOG.warn("[ktubeel] cannot open a direct bridge: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /** Gets or creates the bridge for a plain TCP target. Caller holds LOCK. */
+    private static LoopbackBridge tcpBridgeLocked(String host, int port) {
+        String key = tcpKey(host, port);
+        LoopbackBridge existing = liveLocked(key);
+        if (existing != null) {
+            return existing;
+        }
+        try {
+            LoopbackBridge created = LoopbackBridge.tcp(host, port, CHANNEL_TIMEOUT_MS,
+                    P2pEndpoint::logFailure, cache(), LOG::info);
+            BRIDGES.put(key, created);
+            return created;
+        } catch (IOException e) {
+            LOG.warn("[ktubeel] cannot open a TCP bridge: {}", e.getMessage());
             return null;
         }
     }
@@ -343,8 +359,8 @@ public final class P2pEndpoint {
      * This is what lets the server list ping a {@code p2p} entry without the
      * player having to join it once first.</p>
      */
-    private static LoopbackBridge rendezvousBridgeLocked(String secret, boolean deferred, boolean ktubeel) {
-        String key = rendezvousKey(secret, ktubeel);
+    private static LoopbackBridge rendezvousBridgeLocked(String secret, boolean deferred) {
+        String key = rendezvousKey(secret);
         LoopbackBridge existing = liveLocked(key);
         if (existing != null) {
             return existing;
@@ -354,7 +370,7 @@ public final class P2pEndpoint {
                     ? P2pClient.lazy(secret, RENDEZVOUS, CONNECT_TIMEOUT_MS)
                     : P2pClient.establish(secret, RENDEZVOUS, CONNECT_TIMEOUT_MS);
             LoopbackBridge created = new LoopbackBridge(client, CHANNEL_TIMEOUT_MS, P2pEndpoint::logFailure,
-                    ktubeel ? cache() : null, ktubeel ? LOG::info : null);
+                    cache(), LOG::info);
             BRIDGES.put(key, created);
             if (deferred) {
                 // Start the STUN/rendezvous/punch work now, not when the server
@@ -385,16 +401,11 @@ public final class P2pEndpoint {
      * talk to. Safe to call repeatedly.
      */
     public static void warmUp(String psk) {
-        warmUp(psk, false);
-    }
-
-    /** Prepares a rendezvous entry in the background; ktubeel selects the Ktubeel bridge. */
-    public static void warmUp(String psk, boolean ktubeel) {
         if (psk == null || psk.isBlank()) {
             return;
         }
         try {
-            portFor(psk.trim(), ktubeel);
+            portFor(psk.trim());
         } catch (Throwable t) {
             LOG.debug("[ktubeel] warm up failed", t);
         }
@@ -402,29 +413,33 @@ public final class P2pEndpoint {
 
     /** Port the pinger should use for a rendezvous entry, creating the bridge if needed. */
     public static int portFor(String psk) {
-        return portFor(psk, false);
-    }
-
-    /** Port the pinger should use for a rendezvous entry; ktubeel selects the Ktubeel bridge. */
-    public static int portFor(String psk, boolean ktubeel) {
         if (psk == null || psk.isBlank()) {
             return Addresses.UNREACHABLE_PORT;
         }
         synchronized (LOCK) {
-            LoopbackBridge ready = rendezvousBridgeLocked(psk.trim(), true, ktubeel);
+            LoopbackBridge ready = rendezvousBridgeLocked(psk.trim(), true);
             return ready != null ? ready.port() : Addresses.UNREACHABLE_PORT;
         }
     }
 
-    /** Port the pinger should use for a direct entry; creates the bridge if needed. */
+    /** Port the pinger should use for a direct UDP entry; creates the bridge if needed. */
     public static int directPort(InetSocketAddress peer, String secret) {
-        return directPort(peer, secret, false);
+        if (peer == null) {
+            return Addresses.UNREACHABLE_PORT;
+        }
+        synchronized (LOCK) {
+            LoopbackBridge ready = directBridgeLocked(peer, secret);
+            return ready != null ? ready.port() : Addresses.UNREACHABLE_PORT;
+        }
     }
 
-    /** Port the pinger should use for a direct entry; ktubeel selects the Ktubeel bridge. */
-    public static int directPort(InetSocketAddress peer, String secret, boolean ktubeel) {
+    /** Port the game should use for a plain TCP target; creates the bridge if needed. */
+    public static int tcpPort(String host, int port) {
+        if (host == null || host.isBlank() || port <= 0 || port > 65535) {
+            return Addresses.UNREACHABLE_PORT;
+        }
         synchronized (LOCK) {
-            LoopbackBridge ready = directBridgeLocked(peer, secret, ktubeel);
+            LoopbackBridge ready = tcpBridgeLocked(host.trim(), port);
             return ready != null ? ready.port() : Addresses.UNREACHABLE_PORT;
         }
     }
@@ -437,11 +452,6 @@ public final class P2pEndpoint {
      * rather than a bare disconnect.</p>
      */
     public static CompletableFuture<LoopbackBridge> establish(String psk) {
-        return establish(psk, false);
-    }
-
-    /** Brings the rendezvous tunnel up; ktubeel selects the Ktubeel protocol. */
-    public static CompletableFuture<LoopbackBridge> establish(String psk, boolean ktubeel) {
         String secret = psk == null ? "" : psk.trim();
         if (secret.isEmpty()) {
             return CompletableFuture.failedFuture(
@@ -450,7 +460,7 @@ public final class P2pEndpoint {
         return CompletableFuture.supplyAsync(() -> {
             LoopbackBridge bridge;
             synchronized (LOCK) {
-                bridge = rendezvousBridgeLocked(secret, false, ktubeel);
+                bridge = rendezvousBridgeLocked(secret, false);
             }
             if (bridge == null) {
                 throw new CompletionException(new IOException("cannot open a rendezvous bridge"));
@@ -476,18 +486,27 @@ public final class P2pEndpoint {
      *               is what a plain {@code udp:host:port} asks for)
      */
     public static CompletableFuture<LoopbackBridge> establishDirect(InetSocketAddress peer, String secret) {
-        return establishDirect(peer, secret, false);
-    }
-
-    /** Brings a direct tunnel up; ktubeel selects the Ktubeel protocol. */
-    public static CompletableFuture<LoopbackBridge> establishDirect(InetSocketAddress peer, String secret, boolean ktubeel) {
         if (peer == null) {
             return CompletableFuture.failedFuture(new IOException("invalid address"));
         }
         synchronized (LOCK) {
-            LoopbackBridge created = directBridgeLocked(peer, secret, ktubeel);
+            LoopbackBridge created = directBridgeLocked(peer, secret);
             if (created == null) {
                 return CompletableFuture.failedFuture(new IOException("cannot open a direct bridge"));
+            }
+            return CompletableFuture.completedFuture(created);
+        }
+    }
+
+    /** Creates (or reuses) the loopback bridge for a plain TCP target. */
+    public static CompletableFuture<LoopbackBridge> establishTcp(String host, int port) {
+        if (host == null || host.isBlank() || port <= 0 || port > 65535) {
+            return CompletableFuture.failedFuture(new IOException("invalid TCP target"));
+        }
+        synchronized (LOCK) {
+            LoopbackBridge created = tcpBridgeLocked(host.trim(), port);
+            if (created == null) {
+                return CompletableFuture.failedFuture(new IOException("cannot open a TCP bridge"));
             }
             return CompletableFuture.completedFuture(created);
         }
