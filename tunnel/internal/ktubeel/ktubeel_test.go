@@ -216,6 +216,92 @@ func TestObserveClientbound(t *testing.T) {
 	if !st2.EncryptionRequested() {
 		t.Fatal("EncryptionRequested() = false")
 	}
+
+	// Server-list status ping: the Handshake next-state (1) marks status
+	// state, where packet id 0x01 is Pong and must not trigger encryption.
+	st3 := NewFramingState()
+	statusHandshake := append(AppendVarInt(nil, 0x00), AppendVarInt(nil, 769)...)
+	statusHandshake = append(statusHandshake, AppendVarInt(nil, int32(len("localhost")))...)
+	statusHandshake = append(statusHandshake, []byte("localhost")...)
+	statusHandshake = append(statusHandshake, 0x00, 0xff)
+	statusHandshake = append(statusHandshake, AppendVarInt(nil, 1)...)
+	st3.ObserveServerbound(statusHandshake)
+	if st3.ObserveClientbound([]byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}) {
+		t.Fatal("status Pong must not be treated as Encryption Request")
+	}
+	if st3.EncryptionRequested() || st3.LoginDone() {
+		t.Fatal("status ping must stay out of login state")
+	}
+
+	// The same id 0x01 after a login Handshake (next-state 2) is an
+	// Encryption Request.
+	st4 := NewFramingState()
+	loginHandshake := append(AppendVarInt(nil, 0x00), AppendVarInt(nil, 769)...)
+	loginHandshake = append(loginHandshake, AppendVarInt(nil, int32(len("localhost")))...)
+	loginHandshake = append(loginHandshake, []byte("localhost")...)
+	loginHandshake = append(loginHandshake, 0x00, 0xff)
+	loginHandshake = append(loginHandshake, AppendVarInt(nil, 2)...)
+	st4.ObserveServerbound(loginHandshake)
+	if !st4.ObserveClientbound(encReq) {
+		t.Fatal("login-state id 0x01 must be an Encryption Request")
+	}
+}
+
+func TestServeStatusPing(t *testing.T) {
+	// A server-list status ping ends with a Pong (clientbound 0x01). The
+	// gateway must keep the optimized session instead of mistaking it for a
+	// login Encryption Request and stalling in the raw-switch wait.
+	f := startGateway(t)
+	f.handshake(t, nil)
+
+	rr := NewRecordReader(f.client)
+	rw := NewRecordWriter(f.client)
+
+	handshake := append(AppendVarInt(nil, 0x00), AppendVarInt(nil, 769)...)
+	handshake = append(handshake, AppendVarInt(nil, int32(len("127.0.0.1")))...)
+	handshake = append(handshake, []byte("127.0.0.1")...)
+	handshake = append(handshake, 0x00, 0xff)
+	handshake = append(handshake, AppendVarInt(nil, 1)...) // next state: status
+	statusRequest := []byte{0x00}
+
+	go func() {
+		rw.WriteRecord(BuildRawPacket(handshake))
+		rw.WriteRecord(BuildRawPacket(statusRequest))
+	}()
+	for i, want := range [][]byte{handshake, statusRequest} {
+		got, err := ReadFrame(f.backendSrv, FrameMode{})
+		if err != nil {
+			t.Fatalf("backend frame %d: %v", i, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("backend frame %d mismatch", i)
+		}
+	}
+
+	statusJSON := bytes.Repeat([]byte(`{"text":"hi"}`), 40)
+	statusResponse := append([]byte{0x00}, AppendVarInt(nil, int32(len(statusJSON)))...)
+	statusResponse = append(statusResponse, statusJSON...)
+	pong := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
+	go func() {
+		WriteFrame(f.backendSrv, FrameMode{}, statusResponse)
+		WriteFrame(f.backendSrv, FrameMode{}, pong)
+		// A later clientbound frame must still arrive: the optimized session
+		// is alive after the Pong.
+		WriteFrame(f.backendSrv, FrameMode{}, []byte{0x05, 0xaa})
+	}()
+	wants := [][]byte{statusResponse, pong, {0x05, 0xaa}}
+	for i, want := range wants {
+		rec, err := rr.ReadRecord()
+		if err != nil {
+			t.Fatalf("read record %d: %v", i, err)
+		}
+		if rec[0] != RecordRawPacket || !bytes.Equal(rec[1:], want) {
+			t.Fatalf("record %d: type %d len %d", i, rec[0], len(rec))
+		}
+	}
+
+	f.client.Close()
+	f.expectDone(t)
 }
 
 func TestRecordRoundTripAndDictionary(t *testing.T) {

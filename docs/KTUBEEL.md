@@ -98,6 +98,11 @@ data      compLen 字节        原始 DEFLATE（nowrap）压缩数据
 自己的状态），所以客户端随后用新模式发出的第一帧在网关侧也按新模式解析，不存在竞态。
 客户端的 serverbound 方向在**整帧读到之后**才读取当前分帧状态。
 
+**区分查询状态与登录**：两端都会解析 serverbound 的第一个包（Handshake）里的 next-state 字段
+（`1` = 服务器列表查询，`2` = 登录，`3` = transfer）。next-state 为 `1` 时进入 status 态，
+此时 clientbound 的 `0x01`（Pong）不会被当作 Encryption Request；否则一次服务器列表 ping
+就会触发原始切换等待并在 30 秒后超时（虽然查询本身仍能正常返回）。
+
 play 阶段的数据包内容完全不解析，因此与游戏版本、插件、模组无关。
 
 ## 4. 在线模式 / 原始切换

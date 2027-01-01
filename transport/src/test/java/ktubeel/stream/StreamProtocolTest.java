@@ -95,6 +95,28 @@ class StreamProtocolTest {
         McFraming.State fresh = new McFraming.State();
         assertTrue(fresh.observe(new byte[]{0x01, 0x00}));
         assertTrue(fresh.encryptionRequested());
+
+        // Server-list ping: the Handshake next-state (1) marks status state,
+        // where packet id 0x01 is Pong and must not look like encryption.
+        McFraming.State status = new McFraming.State();
+        byte[] statusHandshake = concat(
+                concat(new byte[]{0x00, (byte) 0x81, 0x06, 0x09},
+                        "localhost".getBytes(java.nio.charset.StandardCharsets.US_ASCII)),
+                new byte[]{0x00, (byte) 0xff, 0x01});
+        status.observeServerbound(statusHandshake, 0, statusHandshake.length);
+        assertFalse(status.observe(new byte[]{0x01, 1, 2, 3}));
+        assertFalse(status.encryptionRequested());
+        assertFalse(status.loginDone());
+
+        // With a login Handshake (next-state 2) the same id is encryption.
+        McFraming.State login = new McFraming.State();
+        byte[] loginHandshake = concat(
+                concat(new byte[]{0x00, (byte) 0x81, 0x06, 0x09},
+                        "localhost".getBytes(java.nio.charset.StandardCharsets.US_ASCII)),
+                new byte[]{0x00, (byte) 0xff, 0x02});
+        login.observeServerbound(loginHandshake, 0, loginHandshake.length);
+        assertTrue(login.observe(new byte[]{0x01, 0x00}));
+        assertTrue(login.encryptionRequested());
     }
 
     @Test

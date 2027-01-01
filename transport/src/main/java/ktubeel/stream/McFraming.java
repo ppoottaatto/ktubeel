@@ -264,6 +264,8 @@ public final class McFraming {
         private boolean compression;
         private int threshold = -1;
         private boolean encryptionRequested;
+        private boolean handshakeSeen;
+        private boolean statusState;
 
         public synchronized boolean compression() {
             return compression;
@@ -282,12 +284,49 @@ public final class McFraming {
         }
 
         /**
+         * Inspects one decompressed serverbound payload. Only the first packet
+         * (Handshake) matters: its next-state tells a server-list status ping
+         * (1) apart from a real login (2) or transfer (3), so a status Pong
+         * (also id 0x01) is never mistaken for a login Encryption Request.
+         */
+        public synchronized void observeServerbound(byte[] payload, int off, int len) {
+            if (handshakeSeen || len <= 0) {
+                return;
+            }
+            handshakeSeen = true;
+            int[] pos = {off};
+            int end = off + len;
+            try {
+                int id = decodeVarInt(payload, off, len, pos);
+                if (id != 0) {
+                    return;
+                }
+                decodeVarInt(payload, off, len, pos); // protocol version
+                int addrLen = decodeVarInt(payload, off, len, pos);
+                if (addrLen < 0 || addrLen > 4 * 255) {
+                    return;
+                }
+                pos[0] += addrLen;
+                if (pos[0] + 2 > end) {
+                    return;
+                }
+                pos[0] += 2; // port
+                int next = decodeVarInt(payload, off, len, pos);
+                if (next == 1) {
+                    statusState = true;
+                }
+            } catch (IOException e) {
+                // Not a handshake after all; keep the login defaults.
+            }
+        }
+
+        /**
          * Inspects one decompressed clientbound payload. Returns true when it
          * is an Encryption Request, after which the connection switches to
          * opaque bytes on the client's Encryption Response.
          */
         public synchronized boolean observe(byte[] payload, int off, int len) {
-            if (len <= 0 || !loginPhase) {
+            if (len <= 0 || !loginPhase || statusState) {
                 return false;
             }
             int[] pos = {off};

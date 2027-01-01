@@ -99,6 +99,8 @@ type FramingState struct {
 	compression         bool
 	threshold           int
 	encryptionRequested bool
+	handshakeSeen       bool
+	statusState         bool
 }
 
 // NewFramingState returns the state of a fresh connection: login phase,
@@ -133,6 +135,46 @@ func (s *FramingState) LoginDone() bool {
 	return !s.loginPhase
 }
 
+// ObserveServerbound inspects one decompressed serverbound packet.  Only the
+// first packet (Handshake) matters: its next-state field tells a server-list
+// status ping (1) apart from a real login (2) or transfer (3).  Without it a
+// status Pong, which also has packet id 0x01, would look exactly like a login
+// Encryption Request.
+func (s *FramingState) ObserveServerbound(payload []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handshakeSeen || len(payload) == 0 {
+		return
+	}
+	s.handshakeSeen = true
+	br := bytes.NewReader(payload)
+	id, err := ReadVarInt(br)
+	if err != nil || id != 0 {
+		return
+	}
+	if _, err := ReadVarInt(br); err != nil { // protocol version
+		return
+	}
+	addrLen, err := ReadVarInt(br)
+	if err != nil || addrLen < 0 || addrLen > 4*255 {
+		return
+	}
+	if _, err := io.CopyN(io.Discard, br, int64(addrLen)); err != nil { // server address
+		return
+	}
+	var port [2]byte
+	if _, err := io.ReadFull(br, port[:]); err != nil {
+		return
+	}
+	next, err := ReadVarInt(br)
+	if err != nil {
+		return
+	}
+	if next == 1 {
+		s.statusState = true
+	}
+}
+
 // ObserveClientbound inspects one decompressed clientbound packet payload and
 // updates the framing state.  It returns true when this payload is an
 // Encryption Request, which means the connection switches to opaque bytes
@@ -140,7 +182,7 @@ func (s *FramingState) LoginDone() bool {
 func (s *FramingState) ObserveClientbound(payload []byte) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(payload) == 0 || !s.loginPhase {
+	if len(payload) == 0 || !s.loginPhase || s.statusState {
 		return false
 	}
 	br := bytes.NewReader(payload)

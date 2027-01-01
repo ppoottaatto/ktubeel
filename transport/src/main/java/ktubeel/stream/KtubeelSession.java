@@ -152,6 +152,7 @@ public final class KtubeelSession {
                 // client may switch to compressed framing while this thread is
                 // blocked waiting for its next frame.
                 byte[] payload = McFraming.readFrame(localIn, framing);
+                framing.observeServerbound(payload, 0, payload.length);
                 writer.writeRecord(Ktubeel.RECORD_RAW_PACKET, payload, 0, payload.length);
                 tunnelOut.flush();
                 if (switchPending.get() && isEncryptionResponse(payload)) {

@@ -309,6 +309,7 @@ func (s *serverSession) uplink(reader *RecordReader) error {
 		}
 		switch plain[0] {
 		case RecordRawPacket:
+			s.framing.ObserveServerbound(plain[1:])
 			if err := WriteFrame(s.backend, s.framing.Mode(), plain[1:]); err != nil {
 				return err
 			}
