@@ -6,7 +6,8 @@ Ktubeel 在 Tuberl 的加密 KCP 隧道**之上**再加一层「通道内协议�
 - 网关：`ktubeeld`（就是原来的 Tuberl 转发器）。UDP/KCP 通道在握手与 AES-GCM 解密之后、以及
   `-port-tcp` 的 TCP 监听连接，都进入同一个 `internal/ktubeel.Serve`。
 - 客户端：Fabric 模组的回环桥 `LoopbackBridge`，经由 `ktubeel.stream.KtubeelSession` 在
-  「本机原版 TCP」与「对端字节流（KCP 通道或直连 TCP）」之间转码；每条连接都会自动探测对端。
+  「本机原版 TCP」与「对端字节流（KCP 通道或直连 TCP）」之间转码；每条桥连接都会自动探测对端。
+  普通 TCP 地址（`tcp:`、`tcp:主机:端口`、原版 `主机[:端口]` 的 TCP 路径）不经过桥接，直接连接服务器。
 
 一句话：**网关理解原版分帧（长度 VarInt + 可选 zlib），把解压后的数据包负载用
 「跨包字典的原始 DEFLATE 记录」重新压缩，并对内容相同的 clientbound 包直接发 16 字节
@@ -17,7 +18,7 @@ Ktubeel 在 Tuberl 的加密 KCP 隧道**之上**再加一层「通道内协议�
 每条通道可以是：
 
 - **UDP/KCP 隧道**里的一个 KCP conv（`p2p:` / `udp:`，隧道内每个数据报 AES-GCM 加密）；
-- **TCP 直连**（`ktubeeld -port-tcp` 的监听端口；`tcp:`、`tcp:主机:端口` 与原版直连经模组桥接时也走这里，明文 TCP）。
+- **TCP 直连**（`ktubeeld -port-tcp` 的监听端口，明文 TCP；旧版/第三方客户端走本地桥或以 `KTUB` 握手时使用。当前客户端的 `tcp:`、`tcp:主机:端口` 与原版地址 TCP 路径直接连接服务器，不经过桥，也不走 Ktubeel 记录层）。
 
 通道建立后，客户端先发 4 字节魔数：
 
@@ -61,8 +62,8 @@ status   u8                               1 字节
 4. 探测失败的结果在该回环桥上缓存 60 秒，期间的后续连接直接透传，不再重复发送 Hello；
    60 秒后会再探测一次（以防对端升级成 `ktubeeld`）。
 
-因此 `p2p:` / `udp:` / `tcp:` / 原版直连都不区分是否优化：对端是 `ktubeeld` 就自动压缩，
-否则自动透传。
+因此 `p2p:` / `udp:` 隧道地址不区分是否优化：对端是 `ktubeeld` 就自动压缩，否则自动透传。
+`tcp:`、`tcp:主机:端口` 与原版 `主机[:端口]` 的 TCP 路径和 Tuberl 一样直接连服务器，不经过桥接。
 
 ## 2. 记录层（Record Layer）
 

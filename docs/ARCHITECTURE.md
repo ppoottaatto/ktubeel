@@ -7,7 +7,8 @@
 ```
 Minecraft 客户端
   ConnectScreen.startConnecting(...)
-        │  地址 "p2p" → 换成 127.0.0.1:<LoopbackBridge 端口>
+        │  地址 "p2p" / "udp" → 换成 127.0.0.1:<LoopbackBridge 端口>
+        │  地址 "tcp:..." / 普通 主机[:端口] 的 TCP 路径 → 直接连目标服务器
         ▼
   Connection (Netty)  ──普通 TCP──►  127.0.0.1:<端口>
                                         │
@@ -48,6 +49,9 @@ Minecraft 客户端
 - 依赖 Netty 的内部结构（版本一换就崩）；
 - 与压缩、加密、`CustomPayload` 注册、代理类模组的注入点冲突；
 - 难以覆盖登录前后的两套 pipeline。
+
+现在只有 `p2p:` / `udp:` 隧道地址（以及网关 `-port-tcp` 上以 `KTUB` 握手的客户端）使用回环桥接；
+`tcp:`、`tcp:主机:端口` 和原版 `主机[:端口]` 的 TCP 路径直接连接服务器，和原版客户端没有区别。
 
 回环桥接的方案里，Minecraft 看到的是一条**完全普通的本地 TCP 连接**：
 

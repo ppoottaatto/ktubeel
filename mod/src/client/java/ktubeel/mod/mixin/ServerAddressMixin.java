@@ -16,9 +16,11 @@ import ktubeel.mod.P2pEndpoint;
  *
  * <p>Neither {@code p2p:secret} nor {@code udp:host:port} is a valid host:port
  * pair as far as Guava is concerned, so without this the server list ping would
- * fail with an invalid address and the edit screen would refuse to save. All
- * of them resolve to the loopback bridge when the tunnel is up, and to a closed
- * port otherwise (so the entry simply shows as offline).</p>
+ * fail with an invalid address and the edit screen would refuse to save.
+ * Tunnel entries resolve to the loopback bridge when the tunnel is up, and to a
+ * closed port otherwise (so the entry simply shows as offline). {@code tcp:}
+ * entries resolve to the real target address and are pinged directly, exactly
+ * like a vanilla client.</p>
  */
 @Mixin(ServerAddress.class)
 public class ServerAddressMixin {
@@ -30,13 +32,11 @@ public class ServerAddressMixin {
             return;
         }
         if (P2pEndpoint.isTcpDirectAddress(address)) {
-            // tcp:host:port — plain TCP through the loopback bridge, so a
-            // Ktubeel TCP gateway is still detected for the server list ping.
+            // tcp:host:port — plain TCP straight to the explicit endpoint.
             InetSocketAddress target = P2pEndpoint.tcpDirectTarget(address);
-            int port = target == null
-                    ? ktubeel.net.Addresses.UNREACHABLE_PORT
-                    : P2pEndpoint.tcpPort(target.getHostString(), target.getPort());
-            cir.setReturnValue(new ServerAddress("127.0.0.1", port));
+            cir.setReturnValue(target == null
+                    ? new ServerAddress("127.0.0.1", ktubeel.net.Addresses.UNREACHABLE_PORT)
+                    : new ServerAddress(target.getHostString(), target.getPort()));
             return;
         }
         if (P2pEndpoint.isTcpAddress(address)) {
@@ -44,8 +44,7 @@ public class ServerAddressMixin {
             // entry simply shows as offline.
             InetSocketAddress target = P2pEndpoint.tcpTarget(P2pEndpoint.tcpSecret(address));
             if (target != null) {
-                cir.setReturnValue(new ServerAddress("127.0.0.1",
-                        P2pEndpoint.tcpPort(target.getHostString(), target.getPort())));
+                cir.setReturnValue(new ServerAddress(target.getHostString(), target.getPort()));
             } else {
                 cir.setReturnValue(new ServerAddress("127.0.0.1", ktubeel.net.Addresses.UNREACHABLE_PORT));
             }

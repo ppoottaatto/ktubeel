@@ -35,13 +35,13 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code tcp:host:port} - plain TCP to an explicit endpoint;</li>
  *   <li>{@code tcp:<secret>} - learn the peer's public IPv6 endpoint and use a
  *       plain TCP connection;</li>
- *   <li>a bare {@code host[:port]} entry races the UDP tunnel against TCP and
- *       keeps whichever answers first; the TCP side still goes through a
- *       loopback bridge that auto-detects a Ktubeel gateway.</li>
+ *   <li>a bare {@code host[:port]} entry races the UDP tunnel against vanilla
+ *       TCP and keeps whichever answers first; only a tunnel path uses a
+ *       loopback bridge, the TCP side connects straight to the server.</li>
  * </ul>
  *
- * <p>Every bridge auto-detects the Ktubeel protocol on the peer: it greets
- * with the Ktubeel hello and falls back to opaque bytes when the peer does not
+ * <p>Tunnel bridges auto-detect the Ktubeel protocol on the peer: they greet
+ * with the Ktubeel hello and fall back to opaque bytes when the peer does not
  * answer (an old {@code tuberld} gateway or a plain Minecraft server). The
  * shared payload cache backs repeat-visit references on Ktubeel peers.</p>
  *
@@ -286,13 +286,9 @@ public final class P2pEndpoint {
         }, EXECUTOR);
     }
 
-    /** Resolves a {@code tcp:} secret in the background and prepares its bridge. */
+    /** Resolves a {@code tcp:} secret in the background so the server list needs no wait. */
     public static void warmTcp(String secret) {
-        resolveTcp(secret).thenAccept(target -> {
-            if (target != null) {
-                tcpPort(target.getHostString(), target.getPort());
-            }
-        });
+        resolveTcp(secret);
     }
 
     private static String directKey(InetSocketAddress peer, String secret) {
@@ -301,10 +297,6 @@ public final class P2pEndpoint {
 
     private static String rendezvousKey(String secret) {
         return "p2p|" + secret;
-    }
-
-    private static String tcpKey(String host, int port) {
-        return "tcp|" + host.toLowerCase(java.util.Locale.ROOT) + ":" + port;
     }
 
     /**
@@ -366,24 +358,6 @@ public final class P2pEndpoint {
             return created;
         } catch (IOException e) {
             LOG.warn("[ktubeel] cannot open a direct bridge: {}", e.getMessage());
-            return null;
-        }
-    }
-
-    /** Gets or creates the bridge for a plain TCP target. Caller holds LOCK. */
-    private static LoopbackBridge tcpBridgeLocked(String host, int port) {
-        String key = tcpKey(host, port);
-        LoopbackBridge existing = liveLocked(key);
-        if (existing != null) {
-            return existing;
-        }
-        try {
-            LoopbackBridge created = LoopbackBridge.tcp(host, port, CHANNEL_TIMEOUT_MS,
-                    P2pEndpoint::logFailure, cache(), LOG::info);
-            BRIDGES.put(key, created);
-            return created;
-        } catch (IOException e) {
-            LOG.warn("[ktubeel] cannot open a TCP bridge: {}", e.getMessage());
             return null;
         }
     }
@@ -477,17 +451,6 @@ public final class P2pEndpoint {
         }
     }
 
-    /** Port the game should use for a plain TCP target; creates the bridge if needed. */
-    public static int tcpPort(String host, int port) {
-        if (host == null || host.isBlank() || port <= 0 || port > 65535) {
-            return Addresses.UNREACHABLE_PORT;
-        }
-        synchronized (LOCK) {
-            LoopbackBridge ready = tcpBridgeLocked(host.trim(), port);
-            return ready != null ? ready.port() : Addresses.UNREACHABLE_PORT;
-        }
-    }
-
     /**
      * Brings the rendezvous tunnel up for psk, reusing an existing bridge.
      *
@@ -539,9 +502,9 @@ public final class P2pEndpoint {
      * proves itself first. The loser is abandoned, so a server that only
      * answers one protocol still connects without the user choosing.
      *
-     * <p>The TCP winner is reached through the local TCP bridge so a Ktubeel
-     * gateway listening on that port is still detected and its record layer
-     * used; a plain server gets transparent TCP passthrough.</p>
+     * <p>The TCP winner is the real server address, connected directly with
+     * no local bridge: plain servers see an ordinary vanilla client. Only the
+     * UDP tunnel path is bridged and can negotiate Ktubeel.</p>
      */
     public static CompletableFuture<Choice> race(String address, String secret) {
         return CompletableFuture.supplyAsync(() -> {
@@ -573,14 +536,10 @@ public final class P2pEndpoint {
                 }
                 try (java.net.Socket socket = new java.net.Socket()) {
                     socket.connect(peer, (int) RACE_TCP_TIMEOUT_MS);
+                    return new Choice("TCP", peer);
                 } catch (IOException error) {
                     throw new CompletionException(error);
                 }
-                int bridgePort = tcpPort(peer.getHostString(), peer.getPort());
-                if (bridgePort == Addresses.UNREACHABLE_PORT) {
-                    throw new CompletionException(new IOException("cannot open a TCP bridge"));
-                }
-                return new Choice("TCP", new InetSocketAddress("127.0.0.1", bridgePort));
             }, RACE);
 
             CompletableFuture<Choice> winner = new CompletableFuture<>();
@@ -623,20 +582,6 @@ public final class P2pEndpoint {
             LoopbackBridge created = directBridgeLocked(peer, secret);
             if (created == null) {
                 return CompletableFuture.failedFuture(new IOException("cannot open a direct bridge"));
-            }
-            return CompletableFuture.completedFuture(created);
-        }
-    }
-
-    /** Creates (or reuses) the loopback bridge for a plain TCP target. */
-    public static CompletableFuture<LoopbackBridge> establishTcp(String host, int port) {
-        if (host == null || host.isBlank() || port <= 0 || port > 65535) {
-            return CompletableFuture.failedFuture(new IOException("invalid TCP target"));
-        }
-        synchronized (LOCK) {
-            LoopbackBridge created = tcpBridgeLocked(host.trim(), port);
-            if (created == null) {
-                return CompletableFuture.failedFuture(new IOException("cannot open a TCP bridge"));
             }
             return CompletableFuture.completedFuture(created);
         }
