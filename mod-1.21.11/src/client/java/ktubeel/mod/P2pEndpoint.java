@@ -17,6 +17,7 @@ import ktubeel.net.LoopbackBridge;
 import ktubeel.net.P2pClient;
 import ktubeel.net.Rendezvous;
 import ktubeel.net.RendezvousManager;
+import ktubeel.stream.Ktubeel;
 import ktubeel.stream.PayloadCache;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
@@ -35,15 +36,20 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code tcp:host:port} - plain TCP to an explicit endpoint;</li>
  *   <li>{@code tcp:<secret>} - learn the peer's public IPv6 endpoint and use a
  *       plain TCP connection;</li>
- *   <li>a bare {@code host[:port]} entry races the UDP tunnel against vanilla
- *       TCP and keeps whichever answers first; only a tunnel path uses a
- *       loopback bridge, the TCP side connects straight to the server.</li>
+ *   <li>a bare {@code host[:port]} entry races the UDP tunnel against TCP and
+ *       keeps whichever answers first; the TCP side connects straight to the
+ *       server unless a background probe has identified it as a Ktubeel gateway,
+ *       in which case it goes through a loopback bridge and gets the record
+ *       layer too.</li>
  * </ul>
  *
  * <p>Tunnel bridges auto-detect the Ktubeel protocol on the peer: they greet
  * with the Ktubeel hello and fall back to opaque bytes when the peer does not
- * answer (an old {@code tuberld} gateway or a plain Minecraft server). The
- * shared payload cache backs repeat-visit references on Ktubeel peers.</p>
+ * answer (an old {@code tuberld} gateway or a plain Minecraft server). Plain
+ * TCP endpoints are probed in the background (one TCP connect and one hello
+ * round trip, cached per endpoint) and are bridged only when the probe answered
+ * {@code KTBA}; plain Minecraft servers keep connecting directly. The shared
+ * payload cache backs repeat-visit references on Ktubeel peers.</p>
  *
  * <p>Every distinct endpoint keeps its own bridge (one loopback listener and one
  * UDP socket), so the server list can ping all of them. Direct bridges only bind
@@ -135,6 +141,26 @@ public final class P2pEndpoint {
 
     /** key -> bridge; keys are "p2p|secret", "udp|host:port|secret" or "tcp|host:port". */
     private static final Map<String, LoopbackBridge> BRIDGES = new LinkedHashMap<>();
+    /** "host:port" -> cached Ktubeel TCP gateway probe. Guarded by LOCK. */
+    private static final Map<String, TcpProbe> TCP_PROBES = new LinkedHashMap<>();
+    /** How long a positive TCP gateway probe is trusted before refreshing. */
+    private static final long PROBE_TTL_MS = 10 * 60_000L;
+    /** How long a negative TCP gateway probe is trusted before probing again. */
+    private static final long PROBE_MISS_TTL_MS = 60_000L;
+
+    /** Background probe/KCP warm-up work; never runs on the game render thread. */
+    private static final ExecutorService PROBE = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "ktubeel-probe");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    /** Last result of the one-round-trip Ktubeel hello probe for a TCP endpoint. */
+    private static final class TcpProbe {
+        Boolean ktubeel;
+        long checkedAt;
+        boolean running;
+    }
     /** Content cache shared by every Ktubeel bridge, created on first use. */
     private static volatile PayloadCache payloadCache;
     /** IPv6 endpoint per tcp: secret, learned from the rendezvous. */
@@ -286,9 +312,120 @@ public final class P2pEndpoint {
         }, EXECUTOR);
     }
 
-    /** Resolves a {@code tcp:} secret in the background so the server list needs no wait. */
+    /** Resolves a {@code tcp:} secret in the background and probes its TCP endpoint. */
     public static void warmTcp(String secret) {
-        resolveTcp(secret);
+        resolveTcp(secret).thenAccept(target -> {
+            if (target != null) {
+                isKtubeelTcp(target.getHostString(), target.getPort());
+            }
+        });
+    }
+
+    /**
+     * Returns true when {@code host:port} is known to be a Ktubeel TCP gateway.
+     *
+     * <p>Unknown or stale endpoints start a background probe (4-byte magic plus
+     * version, no manifest) and this call returns false immediately, so plain
+     * Minecraft servers always keep connecting straight away. The result is
+     * cached: positive answers last {@link #PROBE_TTL_MS} and refresh in the
+     * background, negative answers are retried after {@link #PROBE_MISS_TTL_MS}.</p>
+     */
+    public static boolean isKtubeelTcp(String host, int port) {
+        if (host == null || host.isBlank() || port <= 0 || port > 65535) {
+            return false;
+        }
+        String clean = host.trim();
+        String key = probeKey(clean, port);
+        long now = System.currentTimeMillis();
+        synchronized (LOCK) {
+            TcpProbe probe = TCP_PROBES.get(key);
+            if (probe == null) {
+                probe = new TcpProbe();
+                TCP_PROBES.put(key, probe);
+            }
+            boolean known = Boolean.TRUE.equals(probe.ktubeel);
+            long ttl = known ? PROBE_TTL_MS : PROBE_MISS_TTL_MS;
+            if (!probe.running && (probe.ktubeel == null || now - probe.checkedAt >= ttl)) {
+                probe.running = true;
+                final TcpProbe target = probe;
+                PROBE.execute(() -> probeTcp(clean, port, target));
+            }
+            return known;
+        }
+    }
+
+    /**
+     * Local bridge port to use for a TCP endpoint: only a recognised Ktubeel
+     * gateway is bridged (and gets the record layer / compression / references);
+     * a plain server returns {@link Addresses#UNREACHABLE_PORT} so the caller
+     * connects directly to the real address.
+     */
+    public static int ktubeelTcpPort(String host, int port) {
+        if (!isKtubeelTcp(host, port)) {
+            return Addresses.UNREACHABLE_PORT;
+        }
+        synchronized (LOCK) {
+            LoopbackBridge ready = tcpBridgeLocked(host.trim(), port);
+            return ready != null ? ready.port() : Addresses.UNREACHABLE_PORT;
+        }
+    }
+
+    private static String probeKey(String host, int port) {
+        return host.toLowerCase(java.util.Locale.ROOT) + ":" + port;
+    }
+
+    /** One TCP connect plus a manifest-less Ktubeel hello; runs on {@link #PROBE}. */
+    private static void probeTcp(String host, int port, TcpProbe probe) {
+        boolean ktubeel = false;
+        try (java.net.Socket socket = new java.net.Socket()) {
+            socket.connect(new InetSocketAddress(host, port), (int) Ktubeel.HANDSHAKE_TIMEOUT_MS);
+            socket.setSoTimeout((int) Ktubeel.HANDSHAKE_TIMEOUT_MS);
+            socket.setTcpNoDelay(true);
+            byte[] hello = new byte[14];
+            System.arraycopy(Ktubeel.MAGIC_HELLO, 0, hello, 0, 4);
+            hello[4] = (byte) (Ktubeel.PROTOCOL_VERSION >>> 8);
+            hello[5] = (byte) Ktubeel.PROTOCOL_VERSION;
+            // flags and manifest count stay zero
+            java.io.OutputStream out = socket.getOutputStream();
+            out.write(hello);
+            out.flush();
+            byte[] ack = new byte[11];
+            if (readFully(socket.getInputStream(), ack)) {
+                int magic = ((ack[0] & 0xff) << 24) | ((ack[1] & 0xff) << 16)
+                        | ((ack[2] & 0xff) << 8) | (ack[3] & 0xff);
+                int expected = ((Ktubeel.MAGIC_ACK[0] & 0xff) << 24) | ((Ktubeel.MAGIC_ACK[1] & 0xff) << 16)
+                        | ((Ktubeel.MAGIC_ACK[2] & 0xff) << 8) | (Ktubeel.MAGIC_ACK[3] & 0xff);
+                int version = ((ack[4] & 0xff) << 8) | (ack[5] & 0xff);
+                ktubeel = magic == expected && version == Ktubeel.PROTOCOL_VERSION;
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // unreachable or not a Ktubeel gateway
+        } finally {
+            synchronized (LOCK) {
+                probe.ktubeel = ktubeel;
+                probe.checkedAt = System.currentTimeMillis();
+                probe.running = false;
+            }
+        }
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ktubeel] TCP gateway probe: {}", ktubeel ? "ktubeeld" : "plain TCP");
+        }
+    }
+
+    private static boolean readFully(java.io.InputStream in, byte[] buffer) {
+        int offset = 0;
+        try {
+            while (offset < buffer.length) {
+                int n = in.read(buffer, offset, buffer.length - offset);
+                if (n < 0) {
+                    return false;
+                }
+                offset += n;
+            }
+            return true;
+        } catch (IOException error) {
+            return false;
+        }
     }
 
     private static String directKey(InetSocketAddress peer, String secret) {
@@ -297,6 +434,10 @@ public final class P2pEndpoint {
 
     private static String rendezvousKey(String secret) {
         return "p2p|" + secret;
+    }
+
+    private static String tcpKey(String host, int port) {
+        return "tcp|" + probeKey(host, port);
     }
 
     /**
@@ -358,6 +499,24 @@ public final class P2pEndpoint {
             return created;
         } catch (IOException e) {
             LOG.warn("[ktubeel] cannot open a direct bridge: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /** Gets or creates the bridge for a recognised Ktubeel TCP gateway. Caller holds LOCK. */
+    private static LoopbackBridge tcpBridgeLocked(String host, int port) {
+        String key = tcpKey(host, port);
+        LoopbackBridge existing = liveLocked(key);
+        if (existing != null) {
+            return existing;
+        }
+        try {
+            LoopbackBridge created = LoopbackBridge.tcp(host, port, CHANNEL_TIMEOUT_MS,
+                    P2pEndpoint::logFailure, cache(), LOG::info);
+            BRIDGES.put(key, created);
+            return created;
+        } catch (IOException e) {
+            LOG.warn("[ktubeel] cannot open a TCP bridge: {}", e.getMessage());
             return null;
         }
     }
@@ -499,12 +658,13 @@ public final class P2pEndpoint {
 
     /**
      * Starts the UDP tunnel immediately and TCP 50 ms later, keeping whichever
-     * proves itself first. The loser is abandoned, so a server that only
-     * answers one protocol still connects without the user choosing.
+     * proves itself first. The loser is cancelled as soon as the winner is
+     * known, so nothing keeps handshaking in the background.
      *
-     * <p>The TCP winner is the real server address, connected directly with
-     * no local bridge: plain servers see an ordinary vanilla client. Only the
-     * UDP tunnel path is bridged and can negotiate Ktubeel.</p>
+     * <p>If a TCP endpoint has been identified as a Ktubeel gateway its TCP
+     * path goes through the local bridge and negotiates the record layer too;
+     * a plain Minecraft server is handed its real address and connected
+     * directly, exactly like a vanilla client.</p>
      */
     public static CompletableFuture<Choice> race(String address, String secret) {
         return CompletableFuture.supplyAsync(() -> {
@@ -512,6 +672,15 @@ public final class P2pEndpoint {
             if (peer == null) {
                 throw new CompletionException(new IOException("invalid address: " + address));
             }
+            String host = peer.getHostString();
+            int port = peer.getPort();
+            // Kick the gateway probe now: it is one round trip, so the 50 ms
+            // TCP head start usually covers it; negative results never delay
+            // the direct TCP path.
+            isKtubeelTcp(host, port);
+            CompletableFuture<Choice> winner = new CompletableFuture<>();
+            java.util.concurrent.atomic.AtomicReference<LoopbackBridge> udpBridge =
+                    new java.util.concurrent.atomic.AtomicReference<>();
             CompletableFuture<Choice> udp = CompletableFuture.supplyAsync(() -> {
                 LoopbackBridge bridge;
                 synchronized (LOCK) {
@@ -519,6 +688,11 @@ public final class P2pEndpoint {
                 }
                 if (bridge == null) {
                     throw new CompletionException(new IOException("cannot open a direct bridge"));
+                }
+                udpBridge.set(bridge);
+                if (winner.isDone()) {
+                    bridge.close();
+                    throw new CompletionException(new IOException("race already decided"));
                 }
                 try {
                     bridge.probe(RACE_UDP_PROBE_MS);
@@ -534,17 +708,30 @@ public final class P2pEndpoint {
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
                 }
+                if (winner.isDone()) {
+                    throw new CompletionException(new IOException("race already decided"));
+                }
                 try (java.net.Socket socket = new java.net.Socket()) {
                     socket.connect(peer, (int) RACE_TCP_TIMEOUT_MS);
-                    return new Choice("TCP", peer);
                 } catch (IOException error) {
                     throw new CompletionException(error);
                 }
+                if (winner.isDone()) {
+                    throw new CompletionException(new IOException("race already decided"));
+                }
+                int bridgePort = ktubeelTcpPort(host, port);
+                if (bridgePort != Addresses.UNREACHABLE_PORT) {
+                    return new Choice("TCP", new InetSocketAddress("127.0.0.1", bridgePort));
+                }
+                return new Choice("TCP", peer);
             }, RACE);
 
-            CompletableFuture<Choice> winner = new CompletableFuture<>();
             udp.whenComplete((choice, error) -> {
                 if (error != null) {
+                    if (winner.isDone()) {
+                        closeBridge(udpBridge.get());
+                        return;
+                    }
                     // UDP is out; only report once TCP has also failed.
                     tcp.whenComplete((tcpChoice, tcpError) -> {
                         if (tcpError != null) {
@@ -553,11 +740,16 @@ public final class P2pEndpoint {
                     });
                     return;
                 }
-                winner.complete(choice);
+                if (!winner.complete(choice)) {
+                    // TCP won while this bridge was still coming up.
+                    closeBridge(udpBridge.get());
+                }
             });
             tcp.whenComplete((choice, error) -> {
-                if (error == null) {
-                    winner.complete(choice);
+                if (error == null && winner.complete(choice)) {
+                    // TCP won: stop the UDP tunnel that opened meanwhile so
+                    // nothing keeps handshaking in the background.
+                    closeBridge(udpBridge.get());
                 }
             });
             try {
@@ -566,6 +758,12 @@ public final class P2pEndpoint {
                 throw new CompletionException(error);
             }
         }, RACE);
+    }
+
+    private static void closeBridge(LoopbackBridge bridge) {
+        if (bridge != null) {
+            bridge.close();
+        }
     }
 
     /**
@@ -606,5 +804,6 @@ public final class P2pEndpoint {
         }
         EXECUTOR.shutdownNow();
         RACE.shutdownNow();
+        PROBE.shutdownNow();
     }
 }

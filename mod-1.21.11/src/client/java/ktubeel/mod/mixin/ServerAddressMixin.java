@@ -19,8 +19,10 @@ import ktubeel.mod.P2pEndpoint;
  * fail with an invalid address and the edit screen would refuse to save.
  * Tunnel entries resolve to the loopback bridge when the tunnel is up, and to a
  * closed port otherwise (so the entry simply shows as offline). {@code tcp:}
- * entries resolve to the real target address and are pinged directly, exactly
- * like a vanilla client.</p>
+ * entries resolve to the real target address; a recognised Ktubeel gateway is
+ * pinged through the local bridge, any other server directly like a vanilla
+ * client. Plain entries also kick the background TCP gateway probe here so a
+ * server list ping has time to recognise a gateway before joining.</p>
  */
 @Mixin(ServerAddress.class)
 public class ServerAddressMixin {
@@ -32,11 +34,12 @@ public class ServerAddressMixin {
             return;
         }
         if (P2pEndpoint.isTcpDirectAddress(address)) {
-            // tcp:host:port — plain TCP straight to the explicit endpoint.
+            // tcp:host:port — plain TCP to the explicit endpoint; only a
+            // recognised Ktubeel gateway is routed through the local bridge.
             InetSocketAddress target = P2pEndpoint.tcpDirectTarget(address);
             cir.setReturnValue(target == null
                     ? new ServerAddress("127.0.0.1", ktubeel.net.Addresses.UNREACHABLE_PORT)
-                    : new ServerAddress(target.getHostString(), target.getPort()));
+                    : routeTcp(target.getHostString(), target.getPort()));
             return;
         }
         if (P2pEndpoint.isTcpAddress(address)) {
@@ -44,11 +47,21 @@ public class ServerAddressMixin {
             // entry simply shows as offline.
             InetSocketAddress target = P2pEndpoint.tcpTarget(P2pEndpoint.tcpSecret(address));
             if (target != null) {
-                cir.setReturnValue(new ServerAddress(target.getHostString(), target.getPort()));
+                cir.setReturnValue(routeTcp(target.getHostString(), target.getPort()));
             } else {
                 cir.setReturnValue(new ServerAddress("127.0.0.1", ktubeel.net.Addresses.UNREACHABLE_PORT));
             }
             return;
+        }
+        // Plain host[:port]: leave the address untouched, but kick the gateway
+        // probe now so a server list ping has time to identify a Ktubeel
+        // gateway before the player hits join. Plain servers stay direct.
+        String bare = ktubeel.net.Addresses.racyHost(address);
+        if (bare != null) {
+            InetSocketAddress target = ktubeel.net.Addresses.parseHostPort(bare);
+            if (target != null) {
+                P2pEndpoint.isKtubeelTcp(target.getHostString(), target.getPort());
+            }
         }
         if (P2pEndpoint.isUdpAddress(address)) {
             InetSocketAddress target = P2pEndpoint.udpTarget(address);
@@ -57,6 +70,14 @@ public class ServerAddressMixin {
                     : P2pEndpoint.directPort(target, P2pEndpoint.udpSecret(address));
             cir.setReturnValue(new ServerAddress("127.0.0.1", port));
         }
+    }
+
+    private static ServerAddress routeTcp(String host, int port) {
+        int bridgePort = P2pEndpoint.ktubeelTcpPort(host, port);
+        if (bridgePort == ktubeel.net.Addresses.UNREACHABLE_PORT) {
+            return new ServerAddress(host, port);
+        }
+        return new ServerAddress("127.0.0.1", bridgePort);
     }
 
     @Inject(method = "isValidAddress", at = @At("HEAD"), cancellable = true)

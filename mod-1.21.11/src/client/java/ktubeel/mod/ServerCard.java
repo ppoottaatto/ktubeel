@@ -82,10 +82,19 @@ public final class ServerCard {
                     P2pEndpoint.warmUp(P2pEndpoint.pskFrom(data.ip));
                     warmed++;
                 } else if (P2pEndpoint.isTcpDirectAddress(data.ip)) {
-                    // tcp:host:port goes straight to TCP; nothing to resolve
+                    java.net.InetSocketAddress target = P2pEndpoint.tcpDirectTarget(data.ip);
+                    if (target != null) {
+                        P2pEndpoint.isKtubeelTcp(target.getHostString(), target.getPort());
+                    }
                 } else if (P2pEndpoint.isTcpAddress(data.ip)) {
                     P2pEndpoint.warmTcp(P2pEndpoint.tcpSecret(data.ip));
                     warmed++;
+                } else if (P2pEndpoint.isRacyAddress(data.ip)) {
+                    java.net.InetSocketAddress target =
+                            ktubeel.net.Addresses.parseHostPort(ktubeel.net.Addresses.racyHost(data.ip));
+                    if (target != null) {
+                        P2pEndpoint.isKtubeelTcp(target.getHostString(), target.getPort());
+                    }
                 }
             }
             P2pEndpoint.LOG.info("[ktubeel] {} entr(ies) configured, {} added, {} tunnel(s) warming up",
