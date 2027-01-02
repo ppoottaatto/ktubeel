@@ -8,6 +8,7 @@
 		"ktubeel"
 	],
 	"license": "LGPL-3.0-only",
+	"icon": "assets/ktubeel/icon.png",
 	"environment": "client",
 	"entrypoints": {
 		"client": [

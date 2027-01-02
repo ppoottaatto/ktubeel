@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/ktubeel-lockup.svg" alt="Ktubeel" width="420">
+</p>
+
 # Ktubeel
 
 Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具：服务端只需在原版 / 插件服旁边运行一个独立的 Go 网关 `ktubeeld`，玩家客户端安装一个 Fabric 模组，就能在 UDP 隧道或 TCP 连接上获得类似 [Keel](https://github.com/chaoji233/Keel) 的传输层优化——**跨包字典压缩、重复包引用、本地磁盘缓存**。
