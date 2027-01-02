@@ -8,9 +8,12 @@ import java.net.InetSocketAddress;
  *
  * <pre>
  *   p2p[:secret]              rendezvous + hole punching (the default entry)
- *   udp:host:port[#secret]    direct UDP, no rendezvous, no waiting for a punch
+ *   udp:host[:port][#secret]  direct UDP, no rendezvous, no waiting for a punch
+ *   tcp:host:port             plain TCP to an explicit endpoint, no rendezvous
  *   tcp:[secret]              ask the rendezvous for the server's public IPv6
  *                             address and connect to it with plain TCP
+ *   host[:port]               a bare entry: race the UDP tunnel against TCP
+ *                             (the default port is 25565)
  * </pre>
  *
  * <p>None of them selects the Ktubeel protocol: every connection tries the
@@ -81,6 +84,93 @@ public final class Addresses {
         return raw.trim().substring(TCP_PREFIX.length()).trim();
     }
 
+    /** {@code tcp:host:port}: plain TCP to an explicit endpoint, no rendezvous. */
+    public static boolean isTcpDirect(String raw) {
+        if (!isTcp(raw)) {
+            return false;
+        }
+        return parseHostPort(tcpSecret(raw)) != null;
+    }
+
+    /**
+     * Normalizes a bare entry the way vanilla would, but without touching DNS:
+     * {@code host:port}, {@code host} (port 25565) and {@code [v6]:port}.
+     *
+     * @return {@code host:port}, or null when the text is not a plain address
+     */
+    public static String racyHost(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim();
+        if (value.isEmpty() || value.indexOf(' ') >= 0 || isVirtual(value)) {
+            return null;
+        }
+        String host = value;
+        String portPart = "25565";
+        if (value.startsWith("[")) {
+            int closeBracket = value.indexOf(']');
+            if (closeBracket < 0) {
+                return null;
+            }
+            host = value.substring(1, closeBracket);
+            if (closeBracket + 1 < value.length()) {
+                if (value.charAt(closeBracket + 1) != ':') {
+                    return null;
+                }
+                portPart = value.substring(closeBracket + 2).trim();
+            }
+        } else {
+            int colon = value.lastIndexOf(':');
+            if (colon > 0 && value.indexOf(':') == colon) {
+                host = value.substring(0, colon);
+                portPart = value.substring(colon + 1).trim();
+            } else if (colon > 0) {
+                // bare IPv6 literal without brackets: leave it to vanilla
+                return null;
+            }
+        }
+        if (!validHost(host)) {
+            return null;
+        }
+        if (portPart.isEmpty()) {
+            portPart = "25565";
+        }
+        for (int i = 0; i < portPart.length(); i++) {
+            if (!Character.isDigit(portPart.charAt(i))) {
+                return null;
+            }
+        }
+        int port;
+        try {
+            port = Integer.parseInt(portPart);
+        } catch (NumberFormatException error) {
+            return null;
+        }
+        if (port < 1 || port > 65535) {
+            return null;
+        }
+        return host + ":" + port;
+    }
+
+    /** A bare {@code host[:port]} entry takes part in the UDP/TCP race. */
+    public static boolean isRacy(String raw) {
+        return racyHost(raw) != null;
+    }
+
+    private static boolean validHost(String host) {
+        if (host.isEmpty() || host.length() > 253) {
+            return false;
+        }
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (!(Character.isLetterOrDigit(c) || c == '.' || c == '-' || c == '_' || c == ':')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** True for any address the mod intercepts. */
     public static boolean isVirtual(String raw) {
         return isP2p(raw) || isUdp(raw) || isTcp(raw);
@@ -112,7 +202,12 @@ public final class Addresses {
         } else {
             return null;
         }
-        return parseHostPort(stripSecret(body.trim()).trim());
+        InetSocketAddress parsed = parseHostPort(stripSecret(body.trim()).trim());
+        if (parsed != null) {
+            return parsed;
+        }
+        // udp:host without a port means the Minecraft default port
+        return parseHostPort(stripSecret(body.trim()).trim() + ":25565");
     }
 
     /**

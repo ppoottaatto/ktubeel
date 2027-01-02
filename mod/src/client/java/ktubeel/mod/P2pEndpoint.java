@@ -32,10 +32,12 @@ import org.slf4j.LoggerFactory;
  *       punch;</li>
  *   <li>{@code udp:host:port[#secret]} - connect straight to a known endpoint,
  *       no rendezvous and no punching;</li>
+ *   <li>{@code tcp:host:port} - plain TCP to an explicit endpoint;</li>
  *   <li>{@code tcp:<secret>} - learn the peer's public IPv6 endpoint and use a
  *       plain TCP connection;</li>
- *   <li>a vanilla {@code host:port} entered in the game gets a loopback bridge
- *       that dials the server over plain TCP.</li>
+ *   <li>a bare {@code host[:port]} entry races the UDP tunnel against TCP and
+ *       keeps whichever answers first; the TCP side still goes through a
+ *       loopback bridge that auto-detects a Ktubeel gateway.</li>
  * </ul>
  *
  * <p>Every bridge auto-detects the Ktubeel protocol on the peer: it greets
@@ -120,6 +122,17 @@ public final class P2pEndpoint {
         return thread;
     });
 
+    /**
+     * The UDP/TCP race needs two probes plus the coordinator at once, so it
+     * cannot share the single connect thread: a blocking coordinator would
+     * starve the probes it is waiting for.
+     */
+    private static final ExecutorService RACE = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "ktubeel-race");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     /** key -> bridge; keys are "p2p|secret", "udp|host:port|secret" or "tcp|host:port". */
     private static final Map<String, LoopbackBridge> BRIDGES = new LinkedHashMap<>();
     /** Content cache shared by every Ktubeel bridge, created on first use. */
@@ -200,6 +213,20 @@ public final class P2pEndpoint {
     /** True for {@code tcp:<secret>}: plain TCP to the server's public IPv6. */
     public static boolean isTcpAddress(String raw) {
         return Addresses.isTcp(raw);
+    }
+
+    /** {@code tcp:host:port} means plain TCP, no rendezvous and no tunnel. */
+    public static boolean isTcpDirectAddress(String raw) {
+        return Addresses.isTcpDirect(raw);
+    }
+
+    public static InetSocketAddress tcpDirectTarget(String raw) {
+        return Addresses.parseHostPort(Addresses.tcpSecret(raw));
+    }
+
+    /** A bare {@code host[:port]} entry takes part in the UDP/TCP race. */
+    public static boolean isRacyAddress(String raw) {
+        return Addresses.isRacy(raw);
     }
 
     /** Secret of a {@code tcp:} address, or "". */
@@ -496,6 +523,92 @@ public final class P2pEndpoint {
         }, EXECUTOR);
     }
 
+    /** Which path won the race, and where to connect to use it. */
+    public record Choice(String path, InetSocketAddress address) {
+    }
+
+    /** How long the UDP attempt runs alone before TCP is started too. */
+    public static final long RACE_TCP_DELAY_MS = 50;
+    /** TCP connect budget during the race. */
+    public static final long RACE_TCP_TIMEOUT_MS = 3_000;
+    /** How long the UDP handshake may take to prove itself. */
+    public static final long RACE_UDP_PROBE_MS = 4_000;
+
+    /**
+     * Starts the UDP tunnel immediately and TCP 50 ms later, keeping whichever
+     * proves itself first. The loser is abandoned, so a server that only
+     * answers one protocol still connects without the user choosing.
+     *
+     * <p>The TCP winner is reached through the local TCP bridge so a Ktubeel
+     * gateway listening on that port is still detected and its record layer
+     * used; a plain server gets transparent TCP passthrough.</p>
+     */
+    public static CompletableFuture<Choice> race(String address, String secret) {
+        return CompletableFuture.supplyAsync(() -> {
+            InetSocketAddress peer = Addresses.parseHostPort(address);
+            if (peer == null) {
+                throw new CompletionException(new IOException("invalid address: " + address));
+            }
+            CompletableFuture<Choice> udp = CompletableFuture.supplyAsync(() -> {
+                LoopbackBridge bridge;
+                synchronized (LOCK) {
+                    bridge = directBridgeLocked(peer, secret);
+                }
+                if (bridge == null) {
+                    throw new CompletionException(new IOException("cannot open a direct bridge"));
+                }
+                try {
+                    bridge.probe(RACE_UDP_PROBE_MS);
+                } catch (IOException error) {
+                    throw new CompletionException(error);
+                }
+                return new Choice("UDP", new InetSocketAddress("127.0.0.1", bridge.port()));
+            }, RACE);
+
+            CompletableFuture<Choice> tcp = CompletableFuture.supplyAsync(() -> {
+                try {
+                    Thread.sleep(RACE_TCP_DELAY_MS);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                }
+                try (java.net.Socket socket = new java.net.Socket()) {
+                    socket.connect(peer, (int) RACE_TCP_TIMEOUT_MS);
+                } catch (IOException error) {
+                    throw new CompletionException(error);
+                }
+                int bridgePort = tcpPort(peer.getHostString(), peer.getPort());
+                if (bridgePort == Addresses.UNREACHABLE_PORT) {
+                    throw new CompletionException(new IOException("cannot open a TCP bridge"));
+                }
+                return new Choice("TCP", new InetSocketAddress("127.0.0.1", bridgePort));
+            }, RACE);
+
+            CompletableFuture<Choice> winner = new CompletableFuture<>();
+            udp.whenComplete((choice, error) -> {
+                if (error != null) {
+                    // UDP is out; only report once TCP has also failed.
+                    tcp.whenComplete((tcpChoice, tcpError) -> {
+                        if (tcpError != null) {
+                            winner.completeExceptionally(error);
+                        }
+                    });
+                    return;
+                }
+                winner.complete(choice);
+            });
+            tcp.whenComplete((choice, error) -> {
+                if (error == null) {
+                    winner.complete(choice);
+                }
+            });
+            try {
+                return winner.get(CONNECT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Exception error) {
+                throw new CompletionException(error);
+            }
+        }, RACE);
+    }
+
     /**
      * Brings a direct tunnel up to a known endpoint, reusing an existing bridge.
      *
@@ -547,5 +660,6 @@ public final class P2pEndpoint {
             BRIDGES.clear();
         }
         EXECUTOR.shutdownNow();
+        RACE.shutdownNow();
     }
 }

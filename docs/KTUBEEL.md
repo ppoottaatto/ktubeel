@@ -17,7 +17,7 @@ Ktubeel 在 Tuberl 的加密 KCP 隧道**之上**再加一层「通道内协议�
 每条通道可以是：
 
 - **UDP/KCP 隧道**里的一个 KCP conv（`p2p:` / `udp:`，隧道内每个数据报 AES-GCM 加密）；
-- **TCP 直连**（`ktubeeld -port-tcp` 的监听端口；`tcp:` 与原版直连经模组桥接时也走这里，明文 TCP）。
+- **TCP 直连**（`ktubeeld -port-tcp` 的监听端口；`tcp:`、`tcp:主机:端口` 与原版直连经模组桥接时也走这里，明文 TCP）。
 
 通道建立后，客户端先发 4 字节魔数：
 

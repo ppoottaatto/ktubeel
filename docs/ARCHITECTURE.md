@@ -90,7 +90,7 @@ Minecraft 客户端
 | `ktubeel.kcp.KcpStream` | 把 KCP 消息拼成字节流；写侧背压，读侧阻塞 |
 | `ktubeel.proto.Proto` | 16 字节外层头、HMAC 握手、AES-GCM 加解密 |
 | `ktubeel.net.Stun` | RFC 5389 Binding Request / XOR-MAPPED-ADDRESS |
-| `ktubeel.net.Addresses` | 两种虚拟地址的解析：`p2p[:密码]` 与 `udp:主机:端口[#密码]` |
+| `ktubeel.net.Addresses` | 地址解析：`p2p[:密码]`、`udp:主机[:端口][#密码]`、`tcp:主机:端口` / `tcp:密码`，以及纯 `主机[:端口]` 的 UDP/TCP 自动选路 |
 | `ktubeel.net.Rendezvous` | 地址交换的接口、topic/密钥派生、密文载荷编解码 |
 | `ktubeel.net.MqttRendezvous` | MQTT 3.1.1 传输（retained 消息） |
 | `ktubeel.net.NtfyRendezvous` | ntfy 传输（HTTP 发布/订阅） |
@@ -153,7 +153,7 @@ kcp.SetMinRTO(25)         // 参考实现是 30ms，这里压到 25ms
 | 地址 | 握手 | 数据 | 谁能连 |
 | --- | --- | --- | --- |
 | `p2p:密码` | `HMAC-SHA256` 认证 | `AES-128-GCM` | 知道密码的人 |
-| `udp:host:port` | 临时 X25519 交换（不认证） | `AES-128-GCM` | 知道地址的人（除非服务端 `-psk-only`） |
+| `udp:host[:port]` | 临时 X25519 交换（不认证） | `AES-128-GCM` | 知道地址的人（除非服务端 `-psk-only`） |
 
 - 认证通道的密钥：`HMAC-SHA256` 认证 `HELLO`/`HELLO_ACK`，`HELLO` 里带 16 字节随机 nonce，
   重放旧握手得不到新的会话密钥。

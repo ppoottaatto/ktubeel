@@ -39,9 +39,12 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 | 地址 | 路径 | 说明 |
 | --- | --- | --- |
 | `p2p:<密码>` | STUN + rendezvous 打洞 + UDP/KCP 隧道 | 默认入口，适合没有公网 IP 的客户端 |
-| `udp:主机:端口[#密码]` | 直连已知 UDP 端点（KCP 隧道） | 无需 rendezvous；`#密码` 可省略（匿名直连，服务端未开 `-psk-only` 时可用） |
+| `udp:主机[:端口][#密码]` | 直连已知 UDP 端点（KCP 隧道） | 无需 rendezvous；不写端口按 25565；`#密码` 可省略（匿名直连，服务端未开 `-psk-only` 时可用） |
 | `tcp:<密码>` | 通过 rendezvous 查询服务端公网 IPv6，再直接 TCP 连接 | 不走 KCP 隧道；对端是 TCP 网关时自动启用 Ktubeel |
-| `主机:端口`（原版直连） | 模组本地 TCP 桥接 | 对端是 TCP 网关时自动启用 Ktubeel，否则透明转发（单人游戏不受影响） |
+| `tcp:主机:端口` | 只用 TCP，不经过 rendezvous | 经本地 TCP 桥接：对端是 TCP 网关时自动启用 Ktubeel，否则透明转发；不额外显示协议括号 |
+| `主机[:端口]`（原版直连） | 同时尝试 UDP 隧道与 TCP 两条路 | UDP 立刻开始、TCP 晚 50 毫秒发起，先连上者生效；不写端口按 25565；TCP 一侧仍经本地桥接 |
+
+纯 `主机[:端口]`（和原版写法完全一样；不写端口按 25565）会**同时尝试两条路**：立刻开始 UDP 隧道，50 毫秒后再发起 TCP 连接，哪条先连上就用哪条；连接界面的状态文字后面会标出实际生效的协议，例如 `正在连接到服务器… (UDP)` 或 `(TCP)`。服务端只开了 UDP 隧道、只开了 TCP、或两个都开时，都不需要再手动选协议。两条路都经过模组本地桥接，所以对端是 `ktubeeld` 时无论哪条赢都会启用 Ktubeel 优化，普通服务器则透明转发（单人游戏不受影响）。
 
 **所有连接都会自动判断优化是否可用**，不需要特殊前缀：
 
@@ -67,7 +70,7 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 
 - `-port` 同时作为 UDP 监听端口与默认的 Minecraft TCP 目标端口；
 - `-port-udp` / `-port-mc` 分别覆盖两者；
-- `-port-tcp` 额外监听一个 TCP 端口：客户端以 `KTUB` 握手就进入 Ktubeel 协议，否则按原始字节转发给 Minecraft 服务端。`tcp:` 地址使用服务端的公网 IPv6 端口，因此要让 `tcp:` 生效，`-port-tcp` 应与公网 UDP 端口相同；
+- `-port-tcp` 额外监听一个 TCP 端口：客户端以 `KTUB` 握手就进入 Ktubeel 协议，否则按原始字节转发给 Minecraft 服务端。`tcp:` 地址使用服务端的公网 IPv6 端口，因此要让 `tcp:` 生效，`-port-tcp` 应与公网 UDP 端口相同；`tcp:主机:端口` 则直接连到指定的端口；
 - UDP 必须能从公网（或对端）直达；`-psk` 用于 rendezvous 与 `p2p:` 客户端；
 - `-v` 打印每条会话的统计（见下文）；
 - 其它参数（`-stun`、`-rendezvous`、`-proxy-protocol`、`-idle`、`-refresh`、`-check-psk`、`-log`）见 `ktubeeld -h` 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -113,7 +116,7 @@ stats raw_in=2546091 client_raw=64 backend_wire=205777 tunnel_out=181943 refs=98
 
 ## 掉线等待重连（会话恢复）
 
-对协商启用 Ktubeel 的连接（`p2p:` / `udp:` / `tcp:` / 原版直连到 TCP 网关），传输中途断开不再立刻把玩家踢出：
+对协商启用 Ktubeel 的连接（`p2p:` / `udp:` / `tcp:` / 原版直连经桥接），传输中途断开不再立刻把玩家踢出：
 
 - **客户端不退出游戏**：模组的本地回环连接保持打开，Minecraft 画面停在当前世界（期间不会收到新数据），后台自动重连；最多等待约 15 秒，从 0.25 秒逐步退避到 1 秒重试一次。
 - **服务端保留玩家**：`ktubeeld` 不关闭到 Minecraft 服务端的连接，并保留记录层压缩字典、重复包缓存与已发送数据历史；重连成功后服务端以为连接从未断开，玩家仍留在世界里（仍可能受到游戏内伤害）。

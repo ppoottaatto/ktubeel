@@ -29,6 +29,16 @@ public class ServerAddressMixin {
             cir.setReturnValue(new ServerAddress("127.0.0.1", P2pEndpoint.portFor(P2pEndpoint.pskFrom(address))));
             return;
         }
+        if (P2pEndpoint.isTcpDirectAddress(address)) {
+            // tcp:host:port — plain TCP through the loopback bridge, so a
+            // Ktubeel TCP gateway is still detected for the server list ping.
+            InetSocketAddress target = P2pEndpoint.tcpDirectTarget(address);
+            int port = target == null
+                    ? ktubeel.net.Addresses.UNREACHABLE_PORT
+                    : P2pEndpoint.tcpPort(target.getHostString(), target.getPort());
+            cir.setReturnValue(new ServerAddress("127.0.0.1", port));
+            return;
+        }
         if (P2pEndpoint.isTcpAddress(address)) {
             // Ask the rendezvous for the server IPv6; until it is known the
             // entry simply shows as offline.
