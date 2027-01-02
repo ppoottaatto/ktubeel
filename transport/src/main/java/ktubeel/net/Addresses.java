@@ -101,7 +101,11 @@ public final class Addresses {
         if (!isP2p(raw)) {
             return false;
         }
-        return raw.trim().substring(P2P_PREFIX.length()).trim().startsWith("{");
+        String value = raw.trim();
+        if (value.length() <= P2P_PREFIX.length()) {
+            return false; // a bare "p2p" carries neither a secret nor signalling servers
+        }
+        return value.substring(P2P_PREFIX.length()).trim().startsWith("{");
     }
 
     /** Turns {@code p2p:{a}{b}} into {@code signal://a}, {@code signal://b}. */
