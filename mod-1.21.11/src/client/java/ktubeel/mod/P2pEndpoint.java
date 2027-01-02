@@ -26,11 +26,14 @@ import org.slf4j.LoggerFactory;
 /**
  * Owns the P2P connections to the servers the player has entries for.
  *
- * <p>Two address forms reach the tunnel, both handled by {@link Addresses}:</p>
+ * <p>Address forms handled here, all parsed by {@link Addresses}:</p>
  *
  * <ul>
  *   <li>{@code p2p:<secret>} - discover the peer through the rendezvous and
  *       punch;</li>
+ *   <li>{@code p2p:{host:port}{host2:port}} - the same, but over self-hosted
+ *       signalling servers (a {@code ktubeeld} started with {@code -signal-port})
+ *       instead of the public MQTT / ntfy transports;</li>
  *   <li>{@code udp:host:port[#secret]} - connect straight to a known endpoint,
  *       no rendezvous and no punching;</li>
  *   <li>{@code tcp:host:port} - plain TCP to an explicit endpoint;</li>
@@ -86,8 +89,8 @@ public final class P2pEndpoint {
         return screen == null ? null : CONNECTING_LABELS.get(screen);
     }
 
-    /** Server list read from the jar; edit it there, no rebuild needed. */
-    public static final String CONFIG_RESOURCE = "/ktubeel.txt";
+    /** Server list template bundled in the jar; seeds config/ktubeel.cfg on first run. */
+    public static final String CONFIG_RESOURCE = "/ktubeel.cfg";
 
     /**
      * Transports used only to exchange endpoints, tried in parallel.
@@ -172,7 +175,7 @@ public final class P2pEndpoint {
     private P2pEndpoint() {
     }
 
-    /** The raw contents of {@link #CONFIG_RESOURCE}, or "" when missing. */
+    /** The raw contents of the server list, or "" when missing. */
     public static String configText() {
         if (!configLoaded) {
             synchronized (LOCK) {
@@ -185,20 +188,53 @@ public final class P2pEndpoint {
         return configText;
     }
 
+    /** Name of the file inside the game's config directory. */
+    private static final String CONFIG_FILE = "ktubeel.cfg";
+
+    /**
+     * Server list: {@code config/ktubeel.cfg} when it exists, otherwise the copy
+     * bundled in the jar, which is written there first so it can be edited
+     * without unpacking the module.
+     */
+    private static java.nio.file.Path configPath() {
+        try {
+            return FabricLoader.getInstance().getConfigDir().resolve(CONFIG_FILE);
+        } catch (Throwable error) {
+            return java.nio.file.Paths.get("config", CONFIG_FILE);
+        }
+    }
+
+    private static String readContextFile(java.nio.file.Path path) {
+        try {
+            return java.nio.file.Files.exists(path) ? java.nio.file.Files.readString(path) : null;
+        } catch (IOException error) {
+            return null;
+        }
+    }
+
     private static String readConfig() {
+        java.nio.file.Path path = configPath();
+        String external = readContextFile(path);
+        if (external != null) {
+            return external;
+        }
+        // First run: seed the config directory from the bundled template.
         try (InputStream in = P2pEndpoint.class.getResourceAsStream(CONFIG_RESOURCE)) {
             if (in == null) {
                 return "";
             }
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[4096];
-            int read;
-            while ((read = in.read(buffer)) > 0) {
-                out.write(buffer, 0, read);
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            in.transferTo(buffer);
+            String seed = buffer.toString(StandardCharsets.UTF_8);
+            try {
+                java.nio.file.Files.createDirectories(path.getParent());
+                java.nio.file.Files.writeString(path, seed);
+            } catch (IOException ignored) {
+                // read-only config dir: still use the template for this session
             }
-            return out.toString(StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            LOG.warn("[ktubeel] cannot read {}: {}", CONFIG_RESOURCE, e.getMessage());
+            return seed;
+        } catch (IOException error) {
+            LOG.warn("[ktubeel] cannot read {}: {}", CONFIG_RESOURCE, error.getMessage());
             return "";
         }
     }
@@ -530,19 +566,25 @@ public final class P2pEndpoint {
      * player having to join it once first.</p>
      */
     private static LoopbackBridge rendezvousBridgeLocked(String secret, boolean deferred) {
-        String key = rendezvousKey(secret);
+        return rendezvousBridgeLocked(secret, deferred, RENDEZVOUS);
+    }
+
+    /** Same, but over an explicit transport list (self-hosted signalling). */
+    private static LoopbackBridge rendezvousBridgeLocked(String secret, boolean deferred, String[] specs) {
+        String[] transports = specs == null || specs.length == 0 ? RENDEZVOUS : specs;
+        String key = rendezvousKey(secret) + (transports == RENDEZVOUS ? "" : "|" + String.join(",", transports));
         LoopbackBridge existing = liveLocked(key);
         if (existing != null) {
             return existing;
         }
         try {
             P2pClient client = deferred
-                    ? P2pClient.lazy(secret, RENDEZVOUS, CONNECT_TIMEOUT_MS)
-                    : P2pClient.establish(secret, RENDEZVOUS, CONNECT_TIMEOUT_MS);
+                    ? P2pClient.lazy(secret, transports, CONNECT_TIMEOUT_MS)
+                    : P2pClient.establish(secret, transports, CONNECT_TIMEOUT_MS);
             LoopbackBridge created = new LoopbackBridge(client, CHANNEL_TIMEOUT_MS, P2pEndpoint::logFailure,
                     cache(), LOG::info, () -> {
                         try {
-                            return P2pClient.establish(secret, RENDEZVOUS, RECONNECT_TIMEOUT_MS);
+                            return P2pClient.establish(secret, transports, RECONNECT_TIMEOUT_MS);
                         } catch (IOException error) {
                             LOG.debug("[ktubeel] cannot rebuild rendezvous tunnel: {}", error.getMessage());
                             return null;
@@ -599,6 +641,33 @@ public final class P2pEndpoint {
         }
     }
 
+    /**
+     * Prepares a self-hosted signalling entry ({@code p2p:{host:port}}) in the
+     * background so its first ping has something to talk to. Safe to call
+     * repeatedly.
+     */
+    public static void warmUpSignal(String[] specs) {
+        if (specs == null || specs.length == 0) {
+            return;
+        }
+        try {
+            portForSignal(specs);
+        } catch (Throwable t) {
+            LOG.debug("[ktubeel] signal warm up failed", t);
+        }
+    }
+
+    /** Port the pinger should use for a self-hosted signalling entry. */
+    public static int portForSignal(String[] specs) {
+        if (specs == null || specs.length == 0) {
+            return Addresses.UNREACHABLE_PORT;
+        }
+        synchronized (LOCK) {
+            LoopbackBridge ready = rendezvousBridgeLocked("", true, specs);
+            return ready != null ? ready.port() : Addresses.UNREACHABLE_PORT;
+        }
+    }
+
     /** Port the pinger should use for a direct UDP entry; creates the bridge if needed. */
     public static int directPort(InetSocketAddress peer, String secret) {
         if (peer == null) {
@@ -618,15 +687,38 @@ public final class P2pEndpoint {
      * rather than a bare disconnect.</p>
      */
     public static CompletableFuture<LoopbackBridge> establish(String psk) {
+        return establish(psk, RENDEZVOUS);
+    }
+
+    /**
+     * Brings the tunnel up over self-hosted signalling servers
+     * ({@code p2p:{host:port}}). The address carries no password: the signal
+     * channel derives its topic and payload key from the fixed placeholder
+     * secret, and the data channel authenticates with anonymous X25519 ECDH
+     * (so the gateway must not be started with {@code -psk-only}).
+     */
+    public static CompletableFuture<LoopbackBridge> establishSelf(String[] specs) {
+        if (specs == null || specs.length == 0) {
+            return CompletableFuture.failedFuture(
+                    new IOException("no signalling server given, e.g. p2p:{host:port}"));
+        }
+        return openBridge("", specs);
+    }
+
+    public static CompletableFuture<LoopbackBridge> establish(String psk, String[] specs) {
         String secret = psk == null ? "" : psk.trim();
         if (secret.isEmpty()) {
             return CompletableFuture.failedFuture(
                     new IOException("no shared secret: add one to the address, e.g. p2p:<secret>"));
         }
+        return openBridge(secret, specs);
+    }
+
+    private static CompletableFuture<LoopbackBridge> openBridge(String secret, String[] specs) {
         return CompletableFuture.supplyAsync(() -> {
             LoopbackBridge bridge;
             synchronized (LOCK) {
-                bridge = rendezvousBridgeLocked(secret, false);
+                bridge = rendezvousBridgeLocked(secret, false, specs);
             }
             if (bridge == null) {
                 throw new CompletionException(new IOException("cannot open a rendezvous bridge"));

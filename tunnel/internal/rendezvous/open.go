@@ -4,6 +4,7 @@
 //
 //	mqtt://broker.emqx.io:1883      MQTT 3.1.1, retained messages, no quota
 //	https://ntfy.sh                 ntfy raw topic, publish on demand
+//	signal://127.0.0.1:7000         self-hosted raw TCP frames (ktubeeld -signal-port)
 //
 // Both derive the topic and the payload key from the shared secret, so the
 // channel cannot be discovered and the endpoints cannot be read by the service
@@ -35,6 +36,8 @@ func Open(spec, psk string) (Transport, error) {
 	switch {
 	case strings.HasPrefix(spec, "mqtt://"):
 		return newMQTT(strings.TrimPrefix(spec, "mqtt://"), psk)
+	case strings.HasPrefix(spec, "signal://"):
+		return newSignal(strings.TrimPrefix(spec, "signal://"), psk), nil
 	case strings.HasPrefix(spec, "http://"), strings.HasPrefix(spec, "https://"):
 		return newNtfy(spec, psk), nil
 	default:

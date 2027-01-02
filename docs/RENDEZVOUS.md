@@ -41,6 +41,7 @@
 | `https://ntfy.sh` | ntfy 主题，HTTP 发布/订阅 | 默认第三顺位 |
 | `mqtt://<自建地址>:1883` | 自建 mosquitto | 有 VPS / 软路由 / 群晖时最稳 |
 | `https://<自建域名>` | 自建 ntfy | 同上 |
+| `signal://<主机>:<端口>` | `ktubeeld -signal-port` 开出的自建信令（裸 TCP 帧、无 HTTP） | 走不动 MQTT/ntfy（DPI 拦截、端口受限）或有自己的服务器 |
 | `-peer <ip:port>` | 完全不用 rendezvous，静态对端 | 对端可直连（IPv6 / 有端口映射） |
 
 ### 怎么改
@@ -61,13 +62,27 @@ ktubeeld.exe ... -rendezvous off -peer 1.2.3.4:50000
 **模组**：改一个常量再重新编译。
 
 ```java
-// transport/src/main/java/ktubeeld/net/Rendezvous.java
+// transport/src/main/java/ktubeel/net/Rendezvous.java
 String[] DEFAULT_SPECS = {
         "mqtt://自建地址:1883",
 };
 ```
 
 （`mod/src/client/java/ktubeeld/mod/P2pEndpoint.java` 里的 `RENDEZVOUS` 直接引用这个数组。）
+
+### 自建裸 TCP 信令（`-signal-port`）
+
+不想依赖任何公共 MQTT / ntfy、也不想起 mosquitto，可以直接让 `ktubeeld` 自己当信令服务器：
+
+```powershell
+ktubeeld.exe -port 26001 -port-mc 26000 -port-tcp 26001 -psk "随机串" -signal-port 7000
+```
+
+- 只跑**原始 TCP 帧**（4 字节大端长度前缀 + 单行 ASCII），**完全不含 HTTP**，能穿过带 DPI 的 TCP 隧道；`-signal-port` 启用后网关不再连接任何公共 MQTT / ntfy；
+- 连接先做一次明文 X25519 交换（`HELLO <b64 pub>` / `WELCOME <b64 pub>`），会话密钥 `AES-128-GCM = SHA256(shared || "ktubeel-signal-v2")[:16]`；之后每帧是 base64url(nonce || sealed)；
+- 帧内容：`SUB <topic>` / `PUB <topic> <payload>` / `PING` → 服务端回 `OK` / `MSG <payload>` / `PONG` / `ERR`；`maxFrame = 64 KiB`，订阅空闲 3 分钟回收，客户端每 45 秒 `PING`；`topic` 为 8–80 个 `[0-9a-z-]` 字符；
+- **信令本身不带密码**：topic（`topicFor("ktubeel-signal-v1")`）与负载密钥（`keyFor("ktubeel-signal-v1")`）是固定的占位值，两端必须相同；信令只传公网端点密文。`p2p:{主机:端口}` 地址不带密码，数据通道用匿名 X25519（ECDH）握手加密，所以网关不能开 `-psk-only`；需要 PSK 鉴权时改用 `p2p:<密码>` 或 `udp:主机:端口#密码`；
+- 客户端写法：`p2p:{1.2.3.4:7000}{example.com:7000}`，可以写多个信令服务器，先响应的为准；`p2p:<密码>` 的老写法继续走公共 MQTT / ntfy。
 
 ### 自建最省事的做法
 
@@ -95,4 +110,4 @@ allow_anonymous true
 | `mqtt.eclipseprojects.io:1883` | ❌ 超时 | |
 | `ntfy.sh` | ✅ 可达 | 但历史上时通时不通 |
 
-跨语言互通已验证：Go 服务端 ↔ Java 客户端，MQTT 与 ntfy 两条链路都能交换到对方的公网地址。
+跨语言互通已验证：Go 服务端 ↔ Java 客户端，MQTT、ntfy 与自建裸 TCP 信令三条链路都能交换到对方的公网地址。

@@ -207,4 +207,24 @@ class AddressesTest {
         assertTrue(Addresses.parseServerList("", "默认").isEmpty());
         assertTrue(Addresses.parseServerList("# only comments\n\n", "默认").isEmpty());
     }
+
+    @Test
+    void recognisesSelfHostedSignallingAddresses() {
+        assertTrue(Addresses.isSignal("p2p:{1.2.3.4:7000}"));
+        assertTrue(Addresses.isSignal("P2P:{ 1.2.3.4:7000 }"));
+        assertTrue(Addresses.isSignal("p2p:{1.2.3.4:7000}{example.com:7000}"));
+        assertFalse(Addresses.isSignal("p2p:secret"));
+        assertFalse(Addresses.isSignal("p2p"));
+        assertFalse(Addresses.isSignal("udp:1.2.3.4:25565"));
+        assertFalse(Addresses.isSignal(null));
+
+        assertEquals(java.util.List.of("signal://1.2.3.4:7000"),
+                java.util.List.of(Addresses.signalSpecs("p2p:{1.2.3.4:7000}")));
+        assertEquals(java.util.List.of("signal://1.2.3.4:7000", "signal://example.com:7000"),
+                java.util.List.of(Addresses.signalSpecs("p2p:{1.2.3.4:7000}{example.com:7000}")));
+        assertEquals(java.util.List.of("signal://example.com:7000"),
+                java.util.List.of(Addresses.signalSpecs("p2p:{}{example.com:7000}")));
+        assertEquals(0, Addresses.signalSpecs("p2p:{broken").length);
+        assertEquals(0, Addresses.signalSpecs("p2p:secret").length);
+    }
 }

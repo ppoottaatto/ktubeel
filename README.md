@@ -14,6 +14,8 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 - **小包合并**：同方向已排队的多个小数据包会合并进一条 `RecordBatch` 记录再压缩（由握手能力位协商，旧版模组/网关自动退回逐包记录），明显降低小包场景的记录头、压缩块与 KCP 分段开销；队列一空立即发送，不给孤立小包增加定时等待；
 - **UDP 隧道与 TCP 都支持优化**：UDP 走 KCP + AES-GCM + P2P 打洞（隧道层沿自我的另一个项目 [Tuberl](https://github.com/ppoottaatto/tuberl)）；TCP（`tcp:`、`tcp:主机:端口`、`-port-tcp` 监听的网关）识别为 Ktubeel 网关时同样启用记录层压缩/引用/恢复；普通 TCP 服务器则和原版客户端一样直接连接；
 - **掉线等待重连**：网络闪断时客户端不会退出游戏，网关保留服务端连接与会话状态，在恢复窗口内重连成功后继续原字节流，玩家留在服务器里；
+- **自建信令**：不想依赖公共 MQTT / ntfy 时，`ktubeeld -signal-port` 开一个只跑原始 TCP 帧的信令端口（无 HTTP），客户端写 `p2p:{主机:端口}` 即可直连自己的信令服务器；
+- **配置外置**：服务器列表放在游戏目录的 `config/ktubeel.cfg`（首次启动由 jar 内模板复制），升级模组不再覆盖；网关也支持同名参数文件（`ktubeeld.txt`）；
 - **不改动游戏**：只改变传输编码，不解析 play 阶段数据包，与插件、模组、游戏版本无关。
 
 > 许可证：**LGPL-3.0-only**，与我的 Tuberl 相同（见 `LICENSE`、`GPL-3.0.txt`、`NOTICE`）。
@@ -38,11 +40,12 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 
 ## 地址形式
 
-模组拦截以下地址（前缀不区分大小写，可写在 jar 内的 `ktubeel.txt`，也可在游戏内「直接连接」里填写）：
+模组拦截以下地址（前缀不区分大小写，可写进游戏目录的 `config/ktubeel.cfg`，也可在游戏内「直接连接」里填写）：
 
 | 地址 | 路径 | 说明 |
 | --- | --- | --- |
-| `p2p:<密码>` | STUN + rendezvous 打洞 + UDP/KCP 隧道 | 默认入口，适合没有公网 IP 的客户端 |
+| `p2p:<密码>` | STUN + 公共 rendezvous 打洞 + UDP/KCP 隧道 | 默认入口，适合没有公网 IP 的客户端 |
+| `p2p:{主机:端口}{主机2:端口}` | 自建信令（`ktubeeld -signal-port`）+ UDP/KCP 隧道 | 大括号里是信令服务器地址，可写多个、先响应的为准；不需要密码；信令里只有公网端点密文，数据通道用匿名 X25519（ECDH）握手加密 |
 | `udp:主机[:端口][#密码]` | 直连已知 UDP 端点（KCP 隧道） | 无需 rendezvous；不写端口按 25565；`#密码` 可省略（匿名直连，服务端未开 `-psk-only` 时可用） |
 | `tcp:<密码>` | 通过 rendezvous 查询服务端公网 IPv6，再用 TCP 连接 | 不走 KCP 隧道；对端识别为 Ktubeel 网关时经桥接启用优化，普通服务器直接连接；括号显示 `IPv6 Direct` |
 | `tcp:主机:端口` | 只用 TCP，不经过 rendezvous | 对端识别为 Ktubeel 网关时经本地桥接并启用优化，普通服务器直接连接；不额外显示协议括号 |
@@ -66,6 +69,45 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 
 另外，纯 `主机[:端口]` 的竞速在一边胜出后会立即取消另一边：UDP 输掉时关闭正在握手的隧道，TCP 输掉时不再发起多余的连接。
 
+**自建信令**：默认的 `p2p:<密码>` 经公共 `broker.emqx.io` / `test.mosquitto.org` / `ntfy.sh` 交换地址；不想用公共服务时，给 `ktubeeld` 加 `-signal-port <端口>`，客户端把密码位置换成大括号里的信令服务器地址即可，见下文「自建信令」。
+
+## 下载
+
+预编译产物在 [Releases](https://github.com/ppoottaatto/ktubeel/releases)（当前版本 `v1.2.0`，共 10 个文件）：
+
+| 文件 | 说明 |
+| --- | --- |
+| `ktubeel-1.2.0+mc26.3fabric.jar` | Minecraft 26.3 客户端模组（Java 25） |
+| `ktubeel-1.2.0+mc1.21.11fabric.jar` | Minecraft 1.21.11 客户端模组（Java 21） |
+| `ktubeeld-windows-amd64.exe` / `ktubeeld-windows-arm64.exe` | 服务端网关，Windows x64 / ARM64 |
+| `ktubeeld-linux-amd64` / `ktubeeld-linux-arm64` | 服务端网关，Linux x64 / ARM64 |
+| `ktubeel-tools-windows-amd64.zip` 等 4 个 | 各平台全部命令行工具（解压即用，干净文件名） |
+
+国内网络可以用镜像下载，把文件名换成上表任意一个即可：
+
+```
+https://v6.gh-proxy.org/https://github.com/ppoottaatto/ktubeel/releases/download/v1.2.0/ktubeel-1.2.0+mc26.3fabric.jar
+```
+
+### 命令行工具（可选）
+
+release 里另附四个压缩包，一个平台一个，里面装齐该平台的全部工具：
+
+| 压缩包 | 内容 |
+| --- | --- |
+| `ktubeel-tools-windows-amd64.zip` | `ktubeeld.exe`、`ktubeel-client.exe`、`ktubeel-ping.exe`、`ktubeel-echo.exe`、`ktubeel-rtt.exe`、`ktubeel-probe.exe`、`ktubeel-check.exe` |
+| `ktubeel-tools-windows-arm64.zip` | 同上，Windows arm64 |
+| `ktubeel-tools-linux-amd64.zip` | 同上，Linux amd64 |
+| `ktubeel-tools-linux-arm64.zip` | 同上，Linux arm64 |
+
+有 Go 环境（1.27+）的话也可以只装单个工具：
+
+```bash
+go install github.com/ppoottaatto/ktubeel/tunnel/cmd/ktubeel-check@latest
+```
+
+各工具用途见 [docs/TOOLS.md](docs/TOOLS.md)。
+
 ## 快速开始
 
 ### 1. 服务端：运行网关 `ktubeeld`
@@ -81,28 +123,78 @@ Ktubeel 是 Minecraft Java 版的 **P2P 隧道 + 网关侧带宽优化** 工具�
 ./ktubeeld -port 26001 -port-mc 26000 -port-tcp 26001 -psk "换成随机串"
 ```
 
+```bash
+# 同时开一个自建信令端口（裸 TCP 帧，无 HTTP），不再连接公共 MQTT / ntfy
+./ktubeeld -port 26001 -port-mc 26000 -port-tcp 26001 -psk "换成随机串" -signal-port 7000
+```
+
 - `-port` 同时作为 UDP 监听端口与默认的 Minecraft TCP 目标端口；
 - `-port-udp` / `-port-mc` 分别覆盖两者；
 - `-port-tcp` 额外监听一个 TCP 端口：客户端以 `KTUB` 握手就进入 Ktubeel 协议（启用压缩/引用/缓存/恢复），否则按原始字节转发给 Minecraft 服务端（原版客户端，或还没被探测识别的连接）。`tcp:` 地址使用服务端的公网 IPv6 端口，因此要让 `tcp:` 生效，`-port-tcp` 应与公网 UDP 端口相同；`tcp:主机:端口` 则直接连到指定的端口；
-- UDP 必须能从公网（或对端）直达；`-psk` 用于 rendezvous 与 `p2p:` 客户端；
+- UDP 必须能从公网（或对端）直达；`-psk` 用于 rendezvous 与 `p2p:` 客户端（也可用环境变量 `KTUBEEL_PSK`）；
+- `-signal-port` 开一个自建信令端口（只跑裸 TCP 帧，完全无 HTTP），同时禁用公共 MQTT / ntfy；对外的 7000 端口需要能从客户端连到；
+- `ktubeeld` 启动时还会读当前目录里与自己同名的文本文件（如 `ktubeeld.txt`），把里面的内容拆成参数追加到命令行后面，见下文「用同名文件传参数」；
 - `-v` 打印每条会话的统计（见下文）；
-- 其它参数（`-stun`、`-rendezvous`、`-proxy-protocol`、`-idle`、`-refresh`、`-check-psk`、`-log`）见 `ktubeeld -h` 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+- 其它参数（`-stun`、`-rendezvous`、`-proxy-protocol`、`-idle`、`-refresh`、`-check-psk`、`-log`）见 `ktubeeld -h`、[docs/TOOLS.md](docs/TOOLS.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ### 2. 客户端：安装模组
 
 把对应版本的模组 jar 放进该游戏实例的 `mods/` 目录，不需要 Fabric API：
 
-- `ktubeel-1.1.0+mc26.3fabric.jar`：Minecraft 26.3 / Java 25 / Fabric Loader ≥ 0.20.1；
-- `ktubeel-1.1.0+mc1.21.11fabric.jar`：Minecraft 1.21.11 / Java 21 / Fabric Loader ≥ 0.16.14。
+- `ktubeel-1.2.0+mc26.3fabric.jar`：Minecraft 26.3 / Java 25 / Fabric Loader ≥ 0.20.1；
+- `ktubeel-1.2.0+mc1.21.11fabric.jar`：Minecraft 1.21.11 / Java 21 / Fabric Loader ≥ 0.16.14。
 
-在游戏内「多人游戏 → 直接连接」填上表中的任意一种地址即可。也可以把服务器写进 jar 内的 `ktubeel.txt`（一行一个，`名称:地址`，规则见文件内注释）：
+在游戏内「多人游戏 → 直接连接」填上表中的任意一种地址即可。也可以把服务器写进**游戏目录下的 `config/ktubeel.cfg`**（一行一个，`名称:地址`，规则见文件内注释）：模组首次启动时会从 jar 内的模板 `ktubeel.cfg` 自动生成这个文件，之后直接编辑该文件、重启游戏即可，升级模组不会覆盖它：
 
 ```
 我的插件服:p2p:my-secret
+自建信令服:p2p:{1.2.3.4:7000}
 直连优化服:udp:203.0.113.7:26001#my-secret
 IPv6 直连:tcp:my-secret
 原版直连:mc.example.com
 ```
+
+引号规则、注释写法等见 `config/ktubeel.cfg` 内的注释。旧版把列表放在 jar 内 `ktubeel.txt` 的方式已不再使用，从 1.1.0 升级后把原来的行贴进 `config/ktubeel.cfg` 即可。
+
+### 自建信令（不走公共 MQTT）
+
+默认用 `broker.emqx.io` / `test.mosquitto.org` / `ntfy.sh` 交换地址。不想用公共服务的，让 `ktubeeld` 自己开一个信令端口：
+
+```powershell
+ktubeeld.exe -port 26001 -port-mc 26000 -port-tcp 26001 -psk "换成随机串" -signal-port 7000
+```
+
+- 这个端口**只跑原始 TCP 帧，完全没有 HTTP**（4 字节大端长度前缀 + 单行 ASCII：`SUB` / `PUB` / `PING` / `MSG`），可以安全地经过带 DPI 的 TCP 隧道；
+- 加了 `-signal-port` 就**不再连接任何公共 MQTT / ntfy**；
+- 连接先做一次明文 X25519 交换（`HELLO` / `WELCOME`），之后每帧都用会话密钥做 AES-GCM 加密，信令服务器只转发密文；
+- 普通信令订阅空闲 3 分钟回收，客户端每 45 秒 `PING` 一次，单帧上限 64 KiB。
+
+客户端把密码位置换成大括号包住的信令服务器地址，可以写多个，谁先响应就用谁：
+
+```
+p2p:{1.2.3.4:7000}{example.com:7000}
+```
+
+- 大括号里是 `host:port`，对外暴露几个写几个；
+- `p2p:<密码>` 的老写法保持可用（走公共 MQTT / ntfy）；
+- 自建信令**不需要独立密码**：信令通道的 topic 与负载密钥是固定占位值（`ktubeel-signal-v1`），里面只有公网端点密文；`p2p:{主机:端口}` 地址本身不带密码，所以数据通道用匿名 X25519（ECDH）握手加密，**网关不要加 `-psk-only`**（否则会拒绝这类匿名客户端）；需要 PSK 鉴权时用 `p2p:<密码>` 或 `udp:主机:端口#密码`。
+
+### 用同名文件传参数
+
+`ktubeeld` 启动时会看**自己所在目录**里和自己同名的文件（忽略后缀，排除自己）。
+
+- 同名文件按忽略后缀计，但排除 `.log` / `.exe` / `.dll` / `.sys` / `.old` / `.bak` / `.tmp` / `.syso`（如日志 `ktubeeld.log` 不算）；
+- 匹配到的文件数量 **≠ 1**：什么都不做，只按命令行参数运行；
+- 有且仅有 **1** 个：当成文本读（超过 64 KiB、含 NUL 或不是合法 UTF-8 则忽略），把内容拆成参数**拼在命令行后面**；
+- 拆出来的参数如果写错，报错和真在命令行里敲错完全一样（`flag provided but not defined: ...` + 用法，退出码 2）。
+
+例如把 `ktubeeld.exe` 放在 `C:\Servers\ny\`，再放一个 `ktubeeld.txt`：
+
+```
+-port 26001 -port-mc 26000 -port-tcp 26001 -psk 换成随机串 -signal-port 7000
+```
+
+双击 `ktubeeld.exe` 就等于带着这些参数启动（命令行里直接敲的 `ktubeeld` 同样会读同目录的这个文件）。引号可以包住带空格的值，单双引号都行，不支持转义。
 
 ## 确认优化生效
 
@@ -195,8 +287,9 @@ Ktubeel（UDP）  已连接 8m39s
 - **模组兼容**：不替换 Minecraft 网络栈，与 Sodium、ReplayMod、Fabric API 等模组共存；
 - **网关构建**：`ktubeeld` 必须用 **Go 1.27+** 编译。Go 1.25/1.26 的 `compress/flate` 在预置字典 + stored 块输出时有已知 bug（详见 [docs/KTUBEEL.md](docs/KTUBEEL.md)），`tunnel/go.mod` 已声明 `go 1.27`，旧工具链下网关会退化为不带字典的 DEFLATE 并打印 warning；
 - **单人游戏**：原版单人世界与世界内局域网联机都不经过桥接；普通多人 TCP 服务器也直接连接，只有识别为 Ktubeel 网关的地址和隧道地址使用桥接；
-- **版本互操作与发布**：release 同时保留 `v1.0.0`（未含流量面板与小包合并的上一版）和 `v1.1.0`（当前版本）。1.1.0 模组与 1.0.0 网关（或反之）仍可正常使用压缩、引用、缓存与断线重连，只是不会启用 `RecordBatch`（由握手能力位自动协商）；对端是更高版本时旧版模组也不会发送批量记录。
-- **Tuberl 兼容**：隧道握手、加密、PSK 派生与普通地址的 UDP/TCP 自动选路（含胜出后取消另一条、直接连接普通 TCP 服务器）沿用 Tuberl 1.1.0；旧版 `tuberld` 服务端的隧道连接可以被本模组自动识别并退回纯字节透传（不压缩也能正常进入），`ktubeeld` 同样兼容旧版 Tuberl 客户端与直接连接 TCP 监听的原版客户端。
+- **配置文件位置**：服务器列表读游戏目录的 `config/ktubeel.cfg`（首次启动从 jar 内模板生成），不再读 jar 内的 `ktubeel.txt`；从 1.1.0 升级后把原列表贴进 `config/ktubeel.cfg` 即可。
+- **版本互操作与发布**：release 同时保留 `v1.0.0`（未含流量面板与小包合并的旧版）、`v1.1.0`（1.2.0 之前的版本）和当前 `v1.2.0`。1.2.0 模组与 1.1.0 网关（或反之）仍可正常使用压缩、引用、缓存、`RecordBatch`、`RecordServerStats` 与断线重连（按握手能力位自动协商）；自建信令地址 `p2p:{主机:端口}` 需要模组与网关都是 1.2.0。
+- **Tuberl 兼容**：隧道握手、加密、PSK 派生、普通地址的 UDP/TCP 自动选路（含胜出后取消另一条、直接连接普通 TCP 服务器）与自建信令沿用 Tuberl 1.2.0（PSK 派生前缀仍为 `tuberl-psk-v1|`）；旧版 `tuberld` 服务端的隧道连接可以被本模组自动识别并退回纯字节透传（不压缩也能正常进入），`ktubeeld` 同样兼容旧版 Tuberl 客户端与直接连接 TCP 监听的原版客户端。
 
 ## 目录
 
@@ -206,14 +299,16 @@ Ktubeel（UDP）  已连接 8m39s
 | `transport/` | 纯 Java 客户端传输层：KCP 隧道、Ktubeel 协议（`ktubeel.stream`）、`LoopbackBridge`、CLI 工具 |
 | `mod/` | Fabric 26.3 客户端模组（Mixin 接入原版连接流程） |
 | `mod-1.21.11/` | Fabric 1.21.11 客户端模组（同一份源码的旧版本适配） |
+| `assets/` | Windows 网关可执行文件图标（`assets/ktubeel/icon.ico`，由 CI 用 `rsrc` 嵌入） |
 | `docs/` | 协议与架构文档（见下） |
-| `.github/workflows/ci.yml` | 持续集成：Go 测试与交叉编译、Gradle 单测与模组构建、Java↔Go 互操作 |
+| `tools/` | 推送（`push.mjs`）与发布（`release.mjs`）脚本 |
+| `.github/workflows/ci.yml` | 持续集成：Go 测试、图标资源与交叉编译（含工具压缩包）、Gradle 单测与模组构建、Java↔Go 互操作 |
 
 ## 构建与测试
 
 构建与测试由 GitHub Actions 自动完成（`push` 触发），本地无特殊依赖：
 
-- **`tunnel (go)`**：Go 1.27，`go vet ./...`、`go test ./...`，交叉编译 Windows/Linux × amd64/arm64 的 7 个命令行工具；
+- **`tunnel (go)`**：Go 1.27，`go vet ./...`、`go test ./...`，用 `rsrc` 为 Windows 构建嵌入图标，交叉编译 Windows/Linux × amd64/arm64 的 7 个命令行工具，并打包 4 个 `ktubeel-tools-<os>-<arch>.zip`；
 - **`mod (gradle)`**：Java 25，`./gradlew :transport:test :mod:build :mod-1.21.11:build :transport:cliJar`，并校验模组 jar 中声明的 Mixin 类均存在；
 - **`java <-> go interop`**：真实 `ktubeeld` + 假服务端 `ktubeel-mockmc` + Java 桥的端到端测试，覆盖 UDP/KCP 透传、Ktubeel（首次 `refs=2`、复用缓存 `refs=4`）、TCP 监听上的 Ktubeel，以及自动回退到原始 TCP。
 
@@ -222,8 +317,9 @@ Ktubeel（UDP）  已连接 8m39s
 - [docs/KTUBEEL.md](docs/KTUBEEL.md)：Ktubeel 流协议 v1 的格式、两端一致性规则与自动探测说明；
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：隧道架构（KCP、加密、信令、线程模型）；
 - [docs/NAT-TRAVERSAL.md](docs/NAT-TRAVERSAL.md)：打洞原理与自检 `ktubeel-check`；
-- [docs/RENDEZVOUS.md](docs/RENDEZVOUS.md)：rendezvous 传输与私有化部署；
-- [docs/RELEASE.md](docs/RELEASE.md)：当前版本的发布介绍。
+- [docs/RENDEZVOUS.md](docs/RENDEZVOUS.md)：rendezvous 传输、自建裸 TCP 信令与私有化部署；
+- [docs/TOOLS.md](docs/TOOLS.md)：命令行工具与 `ktubeeld` 参数说明；
+- [docs/RELEASE.md](docs/RELEASE.md)：当前版本（1.2.0）的更新日志（历史版本见 `docs/RELEASE-1.1.0.md`、`docs/RELEASE-1.0.0.md`）。
 
 ## 许可
 

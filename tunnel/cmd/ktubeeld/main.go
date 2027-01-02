@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
@@ -12,23 +13,31 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ppoottaatto/ktubeel/tunnel/internal/ktubeel"
+	rendezvouspkg "github.com/ppoottaatto/ktubeel/tunnel/internal/rendezvous"
 	"github.com/ppoottaatto/ktubeel/tunnel/internal/tunnel"
 )
 
 // Version of the forwarder.
-const Version = "1.1.0"
+const Version = "1.2.0"
 
 func main() {
+	// A text file next to the binary whose name matches it (extension ignored)
+	// supplies extra arguments, so a shortcut can be kept free of flags.
+	os.Args = append(os.Args, appendSidecarArgs()...)
+
 	var (
 		port       = flag.Int("port", 25565, "port used for both the UDP listener and the Minecraft TCP target")
 		portUDP    = flag.Int("port-udp", 0, "external UDP port of the tunnel (defaults to -port)")
 		portMC     = flag.Int("port-mc", 0, "TCP port of the local Minecraft server (defaults to -port)")
 		portTCP    = flag.Int("port-tcp", 0, "also listen on this TCP port: Ktubeel when the client greets with KTUB, raw forward otherwise (disabled when 0)")
+		signalPort = flag.Int("signal-port", 0, "serve a raw TCP signalling port (no HTTP) for p2p:{host:port} clients; public MQTT/ntfy are then disabled")
 		psk        = flag.String("psk", os.Getenv("KTUBEEL_PSK"), "shared secret for rendezvous clients (optional)")
 		pskOnly    = flag.Bool("psk-only", false, "reject direct clients that cannot present the shared secret")
 		proxyProto = flag.Bool("proxy-protocol", false, "send a PROXY protocol header with the address the client reported, so the Minecraft server sees the player instead of 127.0.0.1")
@@ -101,9 +110,26 @@ func main() {
 	servers := splitList(*stunList)
 
 	rendezvousSpec := *rendezvous
-	if *psk == "" {
-		// The rendezvous topic is derived from the secret, so without one there
-		// is nothing to derive and anonymous direct clients are the only mode.
+	if *signalPort > 0 {
+		if *signalPort > 65535 {
+			logger.Fatalf("invalid -signal-port %d", *signalPort)
+		}
+		signal := rendezvouspkg.NewSignalServer(fmt.Sprintf(":%d", *signalPort), logger)
+		go func() {
+			if err := signal.Run(); err != nil {
+				logger.Printf("signalling stopped: %v", err)
+			}
+		}()
+		// Self-hosted signalling needs no shared secret of its own and replaces
+		// the public MQTT / ntfy transports.
+		rendezvousSpec = fmt.Sprintf("signal://127.0.0.1:%d", *signalPort)
+		logger.Printf("self-hosted signalling on tcp %d (raw frames, no HTTP)", *signalPort)
+	}
+	if *psk == "" && *signalPort <= 0 {
+		// The MQTT / ntfy rendezvous topic is derived from the secret, so
+		// without one there is nothing to derive and anonymous direct clients
+		// are the only mode. Self-hosted signalling keeps running: its channel
+		// key is fixed and the data channel falls back to anonymous ECDH.
 		rendezvousSpec = "off"
 		logger.Print("no shared secret: direct (anonymous) clients only, rendezvous disabled")
 	}
@@ -186,4 +212,97 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// appendSidecarArgs reads the arguments from a text file whose name matches the
+// executable, ignoring the extension: ktubeeld.exe looks for ktubeeld.txt,
+// ktubeeld.conf, ktubeeld (or any other stem that equals "ktubeeld").
+//
+// It only acts when exactly one such file exists and it looks like text; anything
+// else means no extra arguments. Whatever the file contains is appended to the
+// real command line, so a malformed flag fails exactly as if it had been typed.
+func appendSidecarArgs() []string {
+	self, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	selfName := filepath.Base(self)
+	stem := strings.TrimSuffix(selfName, filepath.Ext(selfName))
+
+	// Look next to the executable: double clicking in Explorer starts us there,
+	// while a shortcut or a service may set a different working directory.
+	dir := filepath.Dir(self)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	matches := make([]string, 0, 2)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.EqualFold(name, selfName) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSuffix(name, filepath.Ext(name)), stem) {
+			continue
+		}
+		// Logs, backups and binaries share the stem but never carry arguments.
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".log", ".exe", ".dll", ".sys", ".old", ".bak", ".tmp", ".syso":
+			continue
+		}
+		matches = append(matches, name)
+	}
+	if len(matches) != 1 {
+		return nil
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, matches[0]))
+	if err != nil || len(data) > 64*1024 {
+		return nil
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return nil // not text
+	}
+	return splitArgs(string(data))
+}
+
+// splitArgs splits a text file into arguments: whitespace separates them, single
+// or double quotes group a value and support no escapes inside.
+func splitArgs(text string) []string {
+	var (
+		args    []string
+		current strings.Builder
+		quote   rune
+		started bool
+	)
+	flush := func() {
+		if started {
+			args = append(args, current.String())
+			current.Reset()
+			started = false
+		}
+	}
+	for _, r := range text {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+				continue
+			}
+			current.WriteRune(r)
+		case r == '"' || r == '\'':
+			quote = r
+			started = true
+		case r == ' ' || r == '\t' || r == '\r' || r == '\n':
+			flush()
+		default:
+			current.WriteRune(r)
+			started = true
+		}
+	}
+	flush()
+	return args
 }

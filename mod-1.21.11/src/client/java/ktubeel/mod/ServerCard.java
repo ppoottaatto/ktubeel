@@ -10,8 +10,9 @@ import net.minecraft.client.multiplayer.ServerList;
 import net.minecraft.network.chat.Component;
 
 /**
- * Creates the multiplayer entries listed in {@code ktubeel.txt} inside the mod
- * jar, the first time the game runs.
+ * Creates the multiplayer entries listed in {@code config/ktubeel.cfg} (seeded
+ * from the {@code ktubeel.cfg} template inside the mod jar), the first time the
+ * game runs.
  *
  * <p>The file holds one entry per line, {@code name:address}; a line that starts
  * with a known address prefix ({@code p2p:} or {@code udp:}) is taken as an
@@ -79,7 +80,11 @@ public final class ServerCard {
                     continue;
                 }
                 if (P2pEndpoint.isP2pAddress(data.ip)) {
-                    P2pEndpoint.warmUp(P2pEndpoint.pskFrom(data.ip));
+                    if (ktubeel.net.Addresses.isSignal(data.ip)) {
+                        P2pEndpoint.warmUpSignal(ktubeel.net.Addresses.signalSpecs(data.ip));
+                    } else {
+                        P2pEndpoint.warmUp(P2pEndpoint.pskFrom(data.ip));
+                    }
                     warmed++;
                 } else if (P2pEndpoint.isTcpDirectAddress(data.ip)) {
                     java.net.InetSocketAddress target = P2pEndpoint.tcpDirectTarget(data.ip);

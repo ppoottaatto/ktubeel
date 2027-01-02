@@ -84,9 +84,11 @@ TCP 路径会先做一次后台能力探测（普通 TCP 连接 + `KTUB` Hello +
 地址里的密码（`p2p:<密码>`）是连接时读取的，所以改密码不需要重新编译；
 `bridge` 按密码缓存，密码一变就会重建整条路径。
 
-密码的默认值放在 jar 根目录的 `ktubeel.txt` 里（注释以 `#` 开头，第一个非空非注释行是密码），
-运行时用 `Class.getResourceAsStream` 读取一次并缓存。文件为空 → 不自动创建服务器卡片，
-用户自己加 `p2p:<密码>` 或 `udp:<主机>:<端口>`。这样发布出去的 jar 不需要重编译就能改密码。
+服务器列表放在游戏目录的 `config/ktubeel.cfg` 里（`#` 开头是注释，一行一个 `名称:地址`，
+规则见文件内注释）。jar 内只带一份模板 `ktubeel.cfg`（`CONFIG_RESOURCE`），首次启动时若
+config 目录下没有该文件就复制过去；之后直接编辑 config 文件、重启即可，升级模组不会覆盖。
+文件里只有注释 → 不自动添加任何服务器卡片，用户自己加 `p2p:<密码>` 或 `udp:<主机>:<端口>`。
+地址还支持 `p2p:{主机:端口}{主机2:端口}`：走自建信令（见下节），不需要密码。
 
 ## 传输层（`transport/`，纯 Java 25）
 
@@ -96,10 +98,11 @@ TCP 路径会先做一次后台能力探测（普通 TCP 连接 + `KTUB` Hello +
 | `ktubeel.kcp.KcpStream` | 把 KCP 消息拼成字节流；写侧背压，读侧阻塞 |
 | `ktubeel.proto.Proto` | 16 字节外层头、HMAC 握手、AES-GCM 加解密 |
 | `ktubeel.net.Stun` | RFC 5389 Binding Request / XOR-MAPPED-ADDRESS |
-| `ktubeel.net.Addresses` | 地址解析：`p2p[:密码]`、`udp:主机[:端口][#密码]`、`tcp:主机:端口` / `tcp:密码`，以及纯 `主机[:端口]` 的 UDP/TCP 自动选路 |
+| `ktubeel.net.Addresses` | 地址解析：`p2p[:密码]` / `p2p:{主机:端口}...`、`udp:主机[:端口][#密码]`、`tcp:主机:端口` / `tcp:密码`，以及纯 `主机[:端口]` 的 UDP/TCP 自动选路 |
 | `ktubeel.net.Rendezvous` | 地址交换的接口、topic/密钥派生、密文载荷编解码 |
 | `ktubeel.net.MqttRendezvous` | MQTT 3.1.1 传输（retained 消息） |
 | `ktubeel.net.NtfyRendezvous` | ntfy 传输（HTTP 发布/订阅） |
+| `ktubeel.net.SignalRendezvous` | 自建信令传输（`signal://host:port`，裸 TCP 帧 + X25519 + AES-GCM，无 HTTP，固定占位密钥 `ktubeel-signal-v1`） |
 | `ktubeel.net.RendezvousManager` | 并行跑多个传输，汇总到一个队列 |
 | `ktubeel.net.P2pClient` | 双栈 UDP socket、多候选地址打洞、握手、通道管理、收包循环、5 ms 定时器 |
 | `ktubeel.net.LoopbackBridge` | 回环 TCP 监听 ↔ KCP 通道 |
@@ -113,7 +116,7 @@ TCP 路径会先做一次后台能力探测（普通 TCP 连接 + `KTUB` Hello +
 | `internal/kcp` | KCP 实现 + 字节流适配（`Stream`） |
 | `internal/proto` | 外层头、HMAC、AES-GCM、地址解析 |
 | `internal/stun` | STUN 客户端（`Discover` 阻塞式；`Request.Send/Match` 供收包循环内探测） |
-| `internal/rendezvous` | 地址交换的传输层（MQTT / ntfy） |
+| `internal/rendezvous` | 地址交换的传输层（MQTT / ntfy / 自建 `signal://` 裸 TCP 帧服务 `SignalServer`） |
 | `internal/tunnel` | `Server`（UDP 收包、会话表、打洞、公网端点刷新、TCP 桥接）、`Client`（互通测试用） |
 
 线程模型：
@@ -180,7 +183,8 @@ STUN 只能返回「本机在公网上呈现的地址」。端口受限锥形 NA
 详见 `docs/NAT-TRAVERSAL.md`。
 
 这一层是**可插拔**的（`tunnel/internal/rendezvous`、`transport/.../net/Rendezvous.java`）：
-默认并行使用两个公共 MQTT broker 和 ntfy.sh，任一可达即可；也可以自建 mosquitto/ntfy，
+默认并行使用两个公共 MQTT broker 和 ntfy.sh，任一可达即可；也可以用 `ktubeeld -signal-port`
+开自建信令（裸 TCP 帧，无 HTTP，启用后不再连公共服务），或自建 mosquitto / ntfy，
 或者用静态对端模式完全关掉。取舍与实测见 `docs/RENDEZVOUS.md`。
 
 载荷带版本号，当前是 `2|role|endpoint|stamp|id|endpoint6`：末尾是可选的 IPv6 端点，

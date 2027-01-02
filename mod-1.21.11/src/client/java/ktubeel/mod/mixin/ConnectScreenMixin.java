@@ -144,7 +144,10 @@ public class ConnectScreenMixin {
                     new java.io.IOException("no p2p secret configured"));
             return;
         }
-        P2pEndpoint.establish(psk).whenComplete((bridge, error) -> minecraft.execute(() -> {
+        var opening = ktubeel.net.Addresses.isSignal(raw)
+                ? P2pEndpoint.establishSelf(ktubeel.net.Addresses.signalSpecs(raw))
+                : P2pEndpoint.establish(psk);
+        opening.whenComplete((bridge, error) -> minecraft.execute(() -> {
             if (minecraft.screen != screen) {
                 return; // cancelled while punching
             }

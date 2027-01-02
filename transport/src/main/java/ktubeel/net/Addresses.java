@@ -8,6 +8,7 @@ import java.net.InetSocketAddress;
  *
  * <pre>
  *   p2p[:secret]              rendezvous + hole punching (the default entry)
+ *   p2p:{host:port}{host2:port}  self-hosted signalling (ktubeeld -signal-port)
  *   udp:host[:port][#secret]  direct UDP, no rendezvous, no waiting for a punch
  *   tcp:host:port             plain TCP to an explicit endpoint, no rendezvous
  *   tcp:[secret]              ask the rendezvous for the server's public IPv6
@@ -90,6 +91,43 @@ public final class Addresses {
             return false;
         }
         return parseHostPort(tcpSecret(raw)) != null;
+    }
+
+    /**
+     * A signalling address: {@code p2p:{host:port}{host2:port}} — the braces
+     * carry self-hosted signalling servers instead of a shared secret.
+     */
+    public static boolean isSignal(String raw) {
+        if (!isP2p(raw)) {
+            return false;
+        }
+        return raw.trim().substring(P2P_PREFIX.length()).trim().startsWith("{");
+    }
+
+    /** Turns {@code p2p:{a}{b}} into {@code signal://a}, {@code signal://b}. */
+    public static String[] signalSpecs(String raw) {
+        if (!isSignal(raw)) {
+            return new String[0];
+        }
+        String body = raw.trim().substring(P2P_PREFIX.length()).trim();
+        java.util.List<String> out = new java.util.ArrayList<>();
+        int at = 0;
+        while (at < body.length()) {
+            int open = body.indexOf('{', at);
+            if (open < 0) {
+                break;
+            }
+            int close = body.indexOf('}', open + 1);
+            if (close < 0) {
+                break;
+            }
+            String hostPort = body.substring(open + 1, close).trim();
+            if (!hostPort.isEmpty()) {
+                out.add("signal://" + hostPort);
+            }
+            at = close + 1;
+        }
+        return out.toArray(new String[0]);
     }
 
     /**

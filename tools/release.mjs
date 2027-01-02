@@ -1,19 +1,20 @@
-// Publishes one Ktubeel release (the v1.0.0 snapshot or the current v1.1.0).
+// Publishes one Ktubeel release (the current version, or a historical snapshot).
 //
 // Release policy:
-//  - the repository keeps two releases: v1.0.0 (the previous build without the
-//    traffic HUD and small-packet batching) and v1.1.0 (current, where the
-//    project stays unless the user explicitly asks for another version);
+//  - the repository keeps three releases: v1.0.0 (the build before the traffic
+//    HUD and small-packet batching), v1.1.0 (the build before the 1.2.0 sync)
+//    and the current v1.2.0, where the project stays unless the user explicitly
+//    asks for another version;
 //  - each run replaces only the release and tag it publishes; every other
 //    release is left untouched;
-//  - the release description lives in docs/RELEASE.md (current version) or
-//    docs/RELEASE-1.0.0.md (the v1.0.0 snapshot) and is written as the first
-//    update log to v1.1.0: what 1.1.0 adds, improves and fixes relative to
-//    1.0.0, plus compatibility and downloads;
-//  - every release carries the same six assets: two mod jars and four gateway
-//    binaries, all built by GitHub Actions.
+//  - the release description of the current version lives in docs/RELEASE.md
+//    and is written as an update log (what changed relative to the previous
+//    version); historical snapshots use docs/RELEASE-<version>.md;
+//  - every release carries the two mod jars and the four gateway binaries;
+//    releases from 1.2.0 on also carry four platform tool zips
+//    (ktubeel-tools-<os>-<arch>.zip), all built by GitHub Actions.
 //
-//   GH_TOKEN=... node tools/release.mjs [--tag v1.1.0] [--notes docs/RELEASE.md]
+//   GH_TOKEN=... node tools/release.mjs [--tag v1.2.0] [--notes docs/RELEASE.md]
 //                                       [--target <commit-sha>] [--dist dist]
 
 import { readFileSync, statSync, existsSync, readdirSync } from 'node:fs';
@@ -33,28 +34,37 @@ const arg = (name, fallback) => {
 
 const owner = 'ppoottaatto';
 const repo = 'ktubeel';
-const tag = arg('--tag', 'v1.1.0');
-const version = tag.replace(/^v/, '');
-const notesPath = arg('--notes', tag === 'v1.0.0' ? 'docs/RELEASE-1.0.0.md' : 'docs/RELEASE.md');
-const target = arg('--target', '');
-const distDir = arg('--dist', 'dist');
-const root = join(import.meta.dirname, '..');
 
-// The mod jars carry the Minecraft version too, e.g. 1.1.0+mc26.3fabric.
-const props = readFileSync(join(root, 'gradle.properties'), 'utf8');
+// Historical snapshots and the notes file each one ships with. They predate
+// the tool zips, so they carry the six original assets only.
+const historical = {
+  'v1.0.0': 'docs/RELEASE-1.0.0.md',
+  'v1.1.0': 'docs/RELEASE-1.1.0.md',
+};
+
+// The mod jars carry the Minecraft version too, e.g. 1.2.0+mc26.3fabric.
+const props = readFileSync(join(import.meta.dirname, '..', 'gradle.properties'), 'utf8');
 const prop = (name) => new RegExp('^' + name + '=(.+)$', 'm').exec(props)[1].trim();
 const currentModVersion = prop('mod_version');
 const currentVersion = currentModVersion.split('+')[0];
 const suffix26 = currentModVersion.slice(currentModVersion.indexOf('+'));
 const otherModVersion = prop('mod_version_12111');
 const suffix12111 = otherModVersion.slice(otherModVersion.indexOf('+'));
-if (tag !== `v${currentVersion}` && tag !== 'v1.0.0') {
-  console.error(`tag ${tag} is neither the current version v${currentVersion} nor the v1.0.0 snapshot`);
+
+const tag = arg('--tag', `v${currentVersion}`);
+const version = tag.replace(/^v/, '');
+const isHistorical = Object.prototype.hasOwnProperty.call(historical, tag);
+if (tag !== `v${currentVersion}` && !isHistorical) {
+  console.error(`tag ${tag} is neither the current version v${currentVersion} nor a historical snapshot (${Object.keys(historical).join(', ')})`);
   process.exit(2);
 }
+const notesPath = arg('--notes', isHistorical ? historical[tag] : 'docs/RELEASE.md');
+const target = arg('--target', '');
+const distDir = arg('--dist', 'dist');
+const root = join(import.meta.dirname, '..');
 const notes = readFileSync(join(root, notesPath), 'utf8').trim();
 if (!notes) {
-  console.error(`${notesPath} is empty: the release description must be a complete fresh introduction`);
+  console.error(`${notesPath} is empty: the release description must be a complete update log`);
   process.exit(2);
 }
 
@@ -100,12 +110,12 @@ for (const tagRef of oldTags) {
   console.log(`removed tag ${tagRef.name}`);
 }
 
-if (!target && tag === 'v1.0.0') {
-  console.error('--target <commit-sha> is required for the historical v1.0.0 release');
+if (!target && isHistorical) {
+  console.error(`--target <commit-sha> is required for the historical ${tag} release`);
   process.exit(2);
 }
 
-// Always a brand-new release, carrying the complete fresh introduction.
+// Always a brand-new release, carrying the complete update log.
 const releasePayload = {
   tag_name: tag,
   name: `ktubeel ${tag}`,
@@ -123,7 +133,7 @@ const release = await api(`https://api.github.com/repos/${owner}/${repo}/release
 });
 console.log(`created release ${tag} (id ${release.id})`);
 
-// Every release carries the same six assets: the forwarder and the mod.
+const platforms = ['windows-amd64', 'windows-arm64', 'linux-amd64', 'linux-arm64'];
 const assets = [
   `ktubeel-${version}${suffix26}.jar`,
   `ktubeel-${version}${suffix12111}.jar`,
@@ -132,6 +142,11 @@ const assets = [
   'ktubeeld-linux-amd64',
   'ktubeeld-linux-arm64',
 ];
+if (!isHistorical) {
+  for (const platform of platforms) {
+    assets.push(`ktubeel-tools-${platform}.zip`);
+  }
+}
 
 const dist = join(root, distDir);
 const missing = assets.filter((name) => !existsSync(join(dist, name)));

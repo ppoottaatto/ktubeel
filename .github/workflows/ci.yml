@@ -25,6 +25,15 @@ jobs:
         working-directory: tunnel
         run: go test ./... -count=1 -timeout 300s
 
+      - name: windows icon resources
+        run: |
+          go install github.com/akavel/rsrc@v0.10.2
+          for cmd in ktubeeld ktubeel-client ktubeel-ping ktubeel-echo ktubeel-rtt ktubeel-probe ktubeel-check; do
+            for arch in amd64 arm64; do
+              "$(go env GOPATH)/bin/rsrc" -arch "$arch" -ico assets/ktubeel/icon.ico -o "tunnel/cmd/$cmd/rsrc_windows_${arch}.syso"
+            done
+          done
+
       - name: build cross platform binaries
         working-directory: tunnel
         run: |
@@ -40,6 +49,15 @@ jobs:
                 go build -trimpath -ldflags "-s -w" \
                 -o "../dist/${cmd}-${goos}-${goarch}${ext}" "./cmd/${cmd}"
             done
+            # One zip per platform holds every tool with clean names (no
+            # platform suffix), ready to unpack and run.
+            rm -rf "../dist/ktubeel-tools-${goos}-${goarch}"
+            mkdir -p "../dist/ktubeel-tools-${goos}-${goarch}"
+            for cmd in ktubeeld ktubeel-client ktubeel-ping ktubeel-echo ktubeel-rtt ktubeel-probe ktubeel-check; do
+              cp "../dist/${cmd}-${goos}-${goarch}${ext}" "../dist/ktubeel-tools-${goos}-${goarch}/${cmd}${ext}"
+            done
+            ( cd "../dist/ktubeel-tools-${goos}-${goarch}" && zip -q "../ktubeel-tools-${goos}-${goarch}.zip" * )
+            rm -rf "../dist/ktubeel-tools-${goos}-${goarch}"
           done
           ls -l ../dist
 

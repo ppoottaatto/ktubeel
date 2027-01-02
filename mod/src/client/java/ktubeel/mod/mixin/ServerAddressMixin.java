@@ -30,7 +30,12 @@ public class ServerAddressMixin {
     @Inject(method = "parseString", at = @At("HEAD"), cancellable = true)
     private static void mcP2p$parse(String address, CallbackInfoReturnable<ServerAddress> cir) {
         if (P2pEndpoint.isP2pAddress(address)) {
-            cir.setReturnValue(new ServerAddress("127.0.0.1", P2pEndpoint.portFor(P2pEndpoint.pskFrom(address))));
+            // p2p:secret uses the public rendezvous; p2p:{host:port} uses
+            // self-hosted signalling servers instead.
+            int port = ktubeel.net.Addresses.isSignal(address)
+                    ? P2pEndpoint.portForSignal(ktubeel.net.Addresses.signalSpecs(address))
+                    : P2pEndpoint.portFor(P2pEndpoint.pskFrom(address));
+            cir.setReturnValue(new ServerAddress("127.0.0.1", port));
             return;
         }
         if (P2pEndpoint.isTcpDirectAddress(address)) {
